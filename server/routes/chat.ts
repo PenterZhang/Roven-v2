@@ -1,0 +1,861 @@
+import { Router } from 'express'
+import { CodeRuntime } from '../runtime/runtimes/code/index.js'
+import { GitRuntime } from '../runtime/runtimes/git/index.js'
+import { IntentClassifier } from '../runtime/actions/intentClassifier.js'
+import { ToolExecutor, ContextBuilder, PromptBuilder } from '../runtime/planner/index.js'
+import { detectProjectMetadata } from '../runtime/planner/metadataDetector.js'
+import { DiffEngine } from '../runtime/actions/diffEngine.js'
+import { ReasoningProtocol } from '../runtime/planner/reasoningProtocol.js'
+import type { LLMCallFn, StreamingLLMCallFn, LLMMessage } from '../runtime/planner/reasoningProtocol.js'
+const router = Router()
+
+const DEFAULT_OLLAMA_HOST = 'http://localhost:11434'
+
+// ─── 非流式 LLM 调用（ReasoningProtocol 用）────────────────
+
+async function callOllamaForProtocol(
+  messages: LLMMessage[],
+  model: string,
+  host: string,
+): Promise<string> {
+  console.log(`[callOllamaForProtocol] model=${model}, host=${host}, messages=${messages.length}`)
+  const response = await fetch(`${host}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, messages, stream: true }),
+  })
+  console.log(`[callOllamaForProtocol] response status: ${response.status}`)
+  if (!response.ok) throw new Error(`Ollama 返回 ${response.status}`)
+
+  // 流式收集完整输出
+  const reader = response.body?.getReader()
+  if (!reader) throw new Error('No reader')
+
+  const decoder = new TextDecoder()
+  let accumulated = ''
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    const chunk = decoder.decode(value, { stream: true })
+    for (const line of chunk.split('\n').filter(Boolean)) {
+      try {
+        const data = JSON.parse(line)
+        if (data.message?.content) {
+          accumulated += data.message.content
+        }
+      } catch { /* skip malformed lines */ }
+    }
+  }
+
+  console.log(`[callOllamaForProtocol] accumulated ${accumulated.length} chars`)
+  return accumulated
+}
+
+// ─── 流式 LLM 调用（ReasoningProtocol Streaming 用）──────────
+
+/**
+ * 流式调用 Ollama，通过回调逐 token 输出
+ * 使用 callback 模式而非 async generator，避免微任务调度延迟
+ */
+async function streamOllamaWithCallback(
+  messages: LLMMessage[],
+  model: string,
+  host: string,
+  onToken: (token: string, type?: 'content' | 'thinking') => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  console.log(`[streamOllamaWithCallback] model=${model}, host=${host}`)
+  const response = await fetch(`${host}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, messages, stream: true }),
+    signal,
+  })
+
+  if (!response.ok) throw new Error(`Ollama 返回 ${response.status}`)
+
+  const reader = response.body?.getReader()
+  if (!reader) throw new Error('No reader')
+
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let tokenCount = 0
+  const startTime = Date.now()
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split('\n')
+    buffer = lines.pop() ?? ''
+
+    for (const line of lines) {
+      if (!line.trim()) continue
+      try {
+        const data = JSON.parse(line)
+        const content = data.message?.content
+        const thinking = data.message?.thinking
+
+        if (content) {
+          tokenCount++
+          if (tokenCount === 1) {
+            console.log(`[streamOllamaWithCallback] first token from Ollama at ${Date.now() - startTime}ms`)
+          }
+          onToken(content, 'content')
+        }
+        if (thinking) {
+          onToken(thinking, 'thinking')
+        }
+      } catch { /* skip malformed lines */ }
+    }
+  }
+
+  console.log(`[streamOllamaWithCallback] done, ${tokenCount} tokens`)
+}
+
+// 共享 Runtime 实例（与 runtime.ts 同一个）
+let codeRuntime: CodeRuntime | null = null
+let gitRuntime: GitRuntime | null = null
+let intentClassifier: IntentClassifier | null = null
+let toolExecutor: ToolExecutor | null = null
+const projectMetadataCache = new Map<string, string | null>()
+
+export function setCodeRuntime(rt: CodeRuntime) {
+  codeRuntime = rt
+  intentClassifier = new IntentClassifier(rt)
+  toolExecutor = new ToolExecutor(rt, gitRuntime, null)
+}
+
+export function setGitRuntime(rt: GitRuntime) {
+  gitRuntime = rt
+  if (toolExecutor) {
+    toolExecutor = new ToolExecutor(codeRuntime, rt, null)
+  }
+}
+
+interface ChatMessage {
+  role: 'user' | 'assistant' | 'system'
+  content: string
+}
+
+// ─── Action Layer 能力提示 ────────────────────────────────
+
+/**
+ * 构建 Action Layer 系统提示
+ * 告诉 LLM 它拥有代码修改能力，以及如何请求修改
+ */
+function buildActionPrompt(projectPath: string): string {
+  return `你是一个代码修改助手。你可以直接修改用户的代码。
+
+重要：你已经拥有项目代码的索引数据（如果上方有提供的话）。基于这些数据回答用户问题。
+绝对不要说"我无法看到你的代码"或"请提供文件路径"之类的话——如果索引数据不足以回答，直接说明你已知的信息并给出建议。
+
+当用户要求修改代码（重命名、重构、修改等）时，直接输出修改指令：
+
+\`\`\`roven-action
+{"action":"rename","oldName":"原名","newName":"新名"}
+\`\`\`
+
+系统会自动查找所有引用并执行修改。不需要你自己搜索文件。
+
+如果用户描述模糊（如"getTime"可能对应索引中的"time"），基于上下文推断最可能的符号名。`
+}
+
+// ─── Ollama 流式调用 ─────────────────────────────────────
+
+/**
+ * 从 LLM 累积输出中检测 unified diff 并构建 action 元数据
+ */
+async function detectDiffAction(
+  fullText: string,
+  projectPath: string,
+): Promise<Record<string, any> | null> {
+  const diffEngine = new DiffEngine(projectPath)
+  const patches = await diffEngine.parseUnifiedDiff(fullText)
+  console.log(`[DiffAction] parsed ${patches.length} patch(es) from LLM output`)
+  if (patches.length === 0) return null
+
+  const summary = diffEngine.summarize(patches)
+  return {
+    type: 'proposal',
+    source: 'fix',
+    planId: `fix-${Date.now()}`,
+    risk: 'low',
+    riskReasons: [],
+    files: patches.map(p => p.filePath),
+    diffs: patches.map(p => ({
+      filePath: p.filePath,
+      before: p.originalContent,
+      after: p.modifiedContent,
+      edits: p.edits,
+    })),
+    status: 'pending',
+    summary: `${summary.totalFiles} 个文件，+${summary.totalAdditions} -${summary.totalDeletions}`,
+  }
+}
+
+async function streamOllama(
+  res: import('express').Response,
+  enrichedMessages: ChatMessage[],
+  model: string,
+  host: string,
+  abortController: AbortController,
+  isClientDisconnected: () => boolean,
+  projectPath?: string,
+) {
+  console.log('[Chat:Ollama] Requesting from:', `${host}/api/chat`)
+  console.log('[Chat:Ollama] Model:', model)
+  const response = await fetch(`${host}/api/chat`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model,
+      messages: enrichedMessages,
+      stream: true,
+    }),
+    signal: abortController.signal,
+  })
+
+  console.log('[Chat:Ollama] Response status:', response.status)
+
+  if (!response.ok) {
+    res.write(`data: ${JSON.stringify({ error: `Ollama 返回 ${response.status}` })}\n\n`)
+    res.end()
+    return
+  }
+
+  const reader = response.body?.getReader()
+  if (!reader) {
+    res.write(`data: ${JSON.stringify({ error: '无法读取响应流' })}\n\n`)
+    res.end()
+    return
+  }
+
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let chunkCount = 0
+  let accumulated = ''  // 累积 LLM 输出，用于 diff 检测
+
+  while (true) {
+    if (isClientDisconnected()) {
+      reader.cancel()
+      break
+    }
+
+    const { done, value } = await reader.read()
+    if (done) break
+
+    chunkCount++
+    buffer += decoder.decode(value, { stream: true })
+
+    // Ollama 返回 NDJSON，按行分割
+    const lines = buffer.split('\n')
+    buffer = lines.pop() ?? ''
+
+    for (const line of lines) {
+      if (!line.trim()) continue
+
+      try {
+        const json = JSON.parse(line)
+
+        if (json.error) {
+          res.write(`data: ${JSON.stringify({ error: json.error })}\n\n`)
+          res.end()
+          return
+        }
+
+        const content = json.message?.content ?? ''
+        const thinking = json.message?.thinking ?? ''
+        const isDone = json.done ?? false
+
+        if (content) accumulated += content
+
+        if (content || thinking || isDone) {
+          const payload: Record<string, any> = { content, thinking, done: isDone }
+          // 流结束时检测 unified diff
+          if (isDone && projectPath && accumulated.includes('```diff')) {
+            try {
+              const action = await detectDiffAction(accumulated, projectPath)
+              if (action) payload.action = action
+            } catch (e) {
+              // diff 检测失败不影响正常流
+            }
+          }
+          res.write(`data: ${JSON.stringify(payload)}\n\n`)
+        }
+
+        if (isDone) {
+          res.end()
+          return
+        }
+      } catch {
+        // 解析失败跳过
+      }
+    }
+  }
+
+  if (!isClientDisconnected()) {
+    res.end()
+  }
+}
+
+// ─── OpenAI-compatible 流式调用 ───────────────────────────
+
+async function streamOpenAI(
+  res: import('express').Response,
+  enrichedMessages: ChatMessage[],
+  model: string,
+  baseUrl: string,
+  apiKey: string,
+  abortController: AbortController,
+  isClientDisconnected: () => boolean,
+  endpoint: string = '/chat/completions',
+  projectPath?: string,
+) {
+  const normalizedBase = baseUrl.replace(/\/chat\/completions\/?$/i, '').replace(/\/+$/, '')
+  const url = `${normalizedBase}${endpoint}`
+  console.log('[Chat:OpenAI] Requesting from:', url)
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      messages: enrichedMessages,
+      stream: true,
+    }),
+    signal: abortController.signal,
+  })
+
+  console.log('[Chat:OpenAI] Response status:', response.status)
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '')
+    const errMsg = errText.slice(0, 300)
+    res.write(`data: ${JSON.stringify({ error: `API 返回 ${response.status}: ${errMsg}` })}\n\n`)
+    res.end()
+    return
+  }
+
+  const reader = response.body?.getReader()
+  if (!reader) {
+    res.write(`data: ${JSON.stringify({ error: '无法读取响应流' })}\n\n`)
+    res.end()
+    return
+  }
+
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let accumulated = ''  // 累积 LLM 输出，用于 diff 检测
+
+  while (true) {
+    if (isClientDisconnected()) {
+      reader.cancel()
+      break
+    }
+
+    const { done, value } = await reader.read()
+    if (done) break
+
+    buffer += decoder.decode(value, { stream: true })
+
+    // OpenAI SSE 格式: data: {...}\n\n
+    const parts = buffer.split('\n\n')
+    buffer = parts.pop() ?? ''
+
+    for (const part of parts) {
+      const line = part.trim()
+      if (!line || !line.startsWith('data: ')) continue
+
+      const payload = line.slice(6)
+
+      // 流结束标记
+      if (payload === '[DONE]') {
+        const donePayload: Record<string, any> = { done: true }
+        // 流结束时检测 unified diff
+        if (projectPath && accumulated.includes('```diff')) {
+          try {
+            const action = await detectDiffAction(accumulated, projectPath)
+            if (action) donePayload.action = action
+          } catch (e) {
+            // diff 检测失败不影响正常流
+          }
+        }
+        res.write(`data: ${JSON.stringify(donePayload)}\n\n`)
+        res.end()
+        return
+      }
+
+      try {
+        const json = JSON.parse(payload)
+
+        // 提取 delta content
+        const delta = json.choices?.[0]?.delta
+        const content = delta?.content ?? ''
+        const reasoning = delta?.reasoning_content ?? delta?.reasoning ?? ''
+        const finishReason = json.choices?.[0]?.finish_reason
+
+        if (content) accumulated += content
+
+        if (content || reasoning || finishReason === 'stop') {
+          const ssePayload: Record<string, any> = {
+            content: content || undefined,
+            thinking: reasoning || undefined,
+            done: finishReason === 'stop',
+          }
+          // 流结束时检测 unified diff
+          if (finishReason === 'stop' && projectPath && accumulated.includes('```diff')) {
+            try {
+              const action = await detectDiffAction(accumulated, projectPath)
+              if (action) ssePayload.action = action
+            } catch (e) {
+              // diff 检测失败不影响正常流
+            }
+          }
+          res.write(`data: ${JSON.stringify(ssePayload)}\n\n`)
+        }
+
+        if (finishReason === 'stop') {
+          res.end()
+          return
+        }
+      } catch {
+        // 解析失败跳过
+      }
+    }
+  }
+
+  if (!isClientDisconnected()) {
+    res.end()
+  }
+}
+
+// ─── 主路由 ──────────────────────────────────────────────
+
+/**
+ * POST /
+ * Body: { messages, model, provider?, ollamaHost?, baseUrl?, apiKey?, projectPath? }
+ * Returns: SSE stream
+ */
+router.post('/', async (req, res) => {
+  const { messages, model, provider, ollamaHost, baseUrl, apiKey, projectPath, endpoint } = req.body as {
+    messages: ChatMessage[]
+    model: string
+    provider?: 'ollama' | 'openai'
+    ollamaHost?: string
+    baseUrl?: string
+    apiKey?: string
+    projectPath?: string
+    endpoint?: string
+  }
+
+  if (!messages || !model) {
+    res.status(400).json({ error: 'messages and model are required' })
+    return
+  }
+
+  console.log(`[Chat] Received request: model=${model}, provider=${provider ?? 'ollama'}, ollamaHost=${ollamaHost ?? 'default'}`)
+
+  // OpenAI 模式需要 baseUrl 和 apiKey
+  if (provider === 'openai' && (!baseUrl || !apiKey)) {
+    res.status(400).json({ error: 'openai provider requires baseUrl and apiKey' })
+    return
+  }
+
+  // 如果有关联项目，查询 CodeRuntime 注入代码上下文
+  let enrichedMessages = messages
+
+  // 自动恢复 CodeRuntime 索引（服务器重启后）
+  if (projectPath && codeRuntime) {
+    codeRuntime.setRootPath(projectPath)
+    // 如果 setRootPath 后仍然是 idle，说明 DB 为空，需要触发索引
+    if (codeRuntime.status !== 'ready') {
+      process.stdout.write(`[Chat] CodeRuntime idle, triggering auto-index...\n`)
+      try {
+        await codeRuntime.index(projectPath)
+        process.stdout.write(`[Chat] Auto-index complete: ${projectPath}\n`)
+      } catch (err: any) {
+        process.stdout.write(`[Chat] Auto-index failed: ${err.message}\n`)
+      }
+    }
+  }
+  if (projectPath && gitRuntime) {
+    gitRuntime.setRootPath(projectPath)
+  }
+
+  process.stdout.write(`[Chat] projectPath: ${projectPath} | codeRuntime status: ${codeRuntime?.status}\n`)
+  if (projectPath) {
+    const lastUserMsg = messages.filter(m => m.role === 'user').pop()
+    if (lastUserMsg) {
+      const systemParts: string[] = []
+
+      // 项目感知前置提示
+      const projectName = projectPath.split('/').pop() || projectPath
+      systemParts.push(`你正在为项目 "${projectName}" 提供技术支持。项目路径：${projectPath}`)
+
+      // ─── Planner 管道：Intent → Tool → Context → Prompt ───
+      if (intentClassifier && toolExecutor) {
+        toolExecutor.setRootPath(projectPath)
+
+        try {
+          const t0 = Date.now()
+          const intentResult = await intentClassifier.classifyQuery(lastUserMsg.content)
+          const t1 = Date.now()
+          process.stdout.write(`[Planner] intent=${intentResult.intent} confidence=${intentResult.confidence} entity=${intentResult.entity?.name ?? 'none'} (${t1 - t0}ms)\n`)
+
+          if (intentResult.entity && intentResult.confidence >= 0.7) {
+            if (intentResult.intent === 'investigate') {
+              // ─── investigate：双链路证据 → Evidence Compiler → LLM ──
+              const entities = intentResult.entities || [intentResult.entity]
+              const allKnowledge: any[] = []
+
+              process.stdout.write(`[Planner] entities to trace: ${entities.map(e => `${e.name}(${e.type})`).join(', ')}\n`)
+              for (const entity of entities) {
+                const traceResult = await toolExecutor.trace(entity)
+                if (traceResult.success && traceResult.data) {
+                  // shape guard: 只有 VariableKnowledge（有 definition 字段）才能进 multiKnowledge
+                  // trace fallback 到 lookup 返回的是 LookupSymbolResult，结构不同
+                  if ('definition' in traceResult.data && traceResult.data.definition) {
+                    allKnowledge.push(traceResult.data)
+                    process.stdout.write(`[Planner]   ✓ ${entity.name} traced OK (VariableKnowledge)\n`)
+                  } else {
+                    process.stdout.write(`[Planner]   ~ ${entity.name} trace returned lookup result (skipped)\n`)
+                  }
+                } else {
+                  process.stdout.write(`[Planner]   ✗ ${entity.name} trace failed\n`)
+                }
+              }
+
+              const t2 = Date.now()
+              process.stdout.write(`[Planner] trace done: ${allKnowledge.length}/${entities.length} entities (${t2 - t1}ms)\n`)
+
+              if (allKnowledge.length > 0) {
+                const ctxBuilder = new ContextBuilder()
+                const context = ctxBuilder.build()
+                context.variableKnowledge = allKnowledge[0]
+                if (allKnowledge.length > 1) {
+                  context.multiKnowledge = allKnowledge
+                }
+
+                if (!projectMetadataCache.has(projectPath)) {
+                  projectMetadataCache.set(projectPath, detectProjectMetadata(projectPath))
+                }
+                const metadata = projectMetadataCache.get(projectPath) ?? null
+
+                // 设置 SSE 响应头（立即开始流式推送）
+                res.setHeader('Content-Type', 'text/event-stream')
+                res.setHeader('Cache-Control', 'no-cache')
+                res.setHeader('Connection', 'keep-alive')
+                res.flushHeaders()
+
+                // 构建流式 LLM 调用函数（callback 模式）
+                const host = ollamaHost || DEFAULT_OLLAMA_HOST
+                const streamingCall: StreamingLLMCallFn = async (messages, onToken, options) => {
+                  await streamOllamaWithCallback(messages, model, host, onToken, options?.signal)
+                }
+
+                // 构建非流式 LLM 调用函数（fallback）
+                const llmCall: LLMCallFn = async (messages, options) => {
+                  return callOllamaForProtocol(messages, model, host)
+                }
+
+                // 跑流式 Reasoning Protocol（1 次 LLM 调用）
+                const abortController = new AbortController()
+                const protocol = new ReasoningProtocol(llmCall, streamingCall)
+
+                let accumulated = ''  // 累积完整输出，用于 diff 检测
+                let firstTokenTime = 0
+
+                // 获取模板实体名和 Symbol Map
+                const templateEntityNames = entities.map(e => e.name)
+                const symbolMapEntries = codeRuntime ? allKnowledge.map(k => ({
+                  name: k.name,
+                  file: k.definition.file,
+                  line: k.definition.line,
+                  kind: k.kind || 'variable',
+                })) : []
+
+                const reasoningResult = await protocol.runStreaming(
+                  context,
+                  metadata,
+                  (chunk) => {
+                    if (!firstTokenTime && (chunk.content || chunk.thinking)) {
+                      firstTokenTime = Date.now()
+                      process.stdout.write(`[ReasoningProtocol] first token at ${firstTokenTime - t2}ms\n`)
+                    }
+                    accumulated += chunk.content
+                    // 每个 token 立即推送给前端（content + thinking）
+                    const payload: Record<string, any> = {}
+                    if (chunk.content) payload.content = chunk.content
+                    if (chunk.thinking) payload.thinking = chunk.thinking
+                    if (Object.keys(payload).length > 0) {
+                      res.write(`data: ${JSON.stringify(payload)}\n\n`)
+                    }
+                  },
+                  abortController,
+                  lastUserMsg.content,
+                  templateEntityNames,
+                  symbolMapEntries,
+                )
+
+                const t3 = Date.now()
+                process.stdout.write(`[ReasoningProtocol] streaming done (${t3 - t2}ms), firstToken=${firstTokenTime - t2}ms, ${accumulated.length} chars, rejected=${reasoningResult.rejected}\n`)
+
+                // rejected → 发送错误信息，不发 diff action
+                if (reasoningResult.rejected) {
+                  const reason = reasoningResult.reason || '证据不足，无法分析'
+                  res.write(`data: ${JSON.stringify({ content: `\n\n⚠️ ${reason}，请尝试提供更多信息或具体文件路径。`, done: true })}\n\n`)
+                  res.end()
+                  return
+                }
+
+                // 流结束，检测 diff action
+                let action: any = undefined
+                if (!reasoningResult.rejected && accumulated.includes('```diff')) {
+                  try {
+                    const diffEngine = new DiffEngine(projectPath!)
+                    const patches = await diffEngine.parseUnifiedDiff(accumulated)
+                    if (patches.length > 0) {
+                      const summary = diffEngine.summarize(patches)
+                      action = {
+                        type: 'proposal',
+                        source: 'fix',
+                        planId: `fix-${Date.now()}`,
+                        risk: 'low',
+                        riskReasons: [],
+                        files: patches.map(p => p.filePath),
+                        diffs: patches.map(p => ({
+                          filePath: p.filePath,
+                          before: p.originalContent,
+                          after: p.modifiedContent,
+                          edits: p.edits,
+                        })),
+                        status: 'pending',
+                        summary: `${summary.totalFiles} 个文件，+${summary.totalAdditions} -${summary.totalDeletions}`,
+                      }
+                    }
+                  } catch (e) {
+                    console.error('[ReasoningProtocol] diff parse failed:', e)
+                  }
+                }
+
+                // 发送最终 SSE 事件（done + action）
+                res.write(`data: ${JSON.stringify({ content: '', done: true, action })}\n\n`)
+                res.end()
+                return // 跳过正常流式流程
+              }
+            } else if (intentResult.intent === 'lookup') {
+              // ─── lookup：符号查找 ──────────────────────
+              const toolResult = await toolExecutor.lookup(intentResult.entity)
+              const t2 = Date.now()
+              process.stdout.write(`[Planner] lookup done (${t2 - t1}ms)\n`)
+
+              // 构建结构化 Context
+              const ctxBuilder = new ContextBuilder()
+              ctxBuilder.addResult(toolResult)
+              const context = ctxBuilder.build()
+
+              // 项目元数据（P3，带缓存）
+              if (!projectMetadataCache.has(projectPath)) {
+                projectMetadataCache.set(projectPath, detectProjectMetadata(projectPath))
+              }
+              const metadata = projectMetadataCache.get(projectPath) ?? null
+
+              // Context → Markdown
+              const contextMarkdown = PromptBuilder.build(context, metadata, undefined, 'lookup')
+              const t3 = Date.now()
+              process.stdout.write(`[Planner] prompt built (${t3 - t2}ms), total pipeline: ${t3 - t0}ms\n`)
+              if (contextMarkdown) {
+                systemParts.push(contextMarkdown)
+              }
+
+              // 不注入文件全文 — Symbol Card 已经包含符号定义和代码片段
+            }
+          }
+        } catch (plannerErr: any) {
+          process.stdout.write(`[Planner] error: ${plannerErr.message}\n`)
+        }
+      }
+
+      // Action Layer 能力提示
+      systemParts.push(buildActionPrompt(projectPath))
+
+      const systemContent = systemParts.join('\n\n')
+
+      enrichedMessages = [
+        ...messages.slice(0, -1),
+        { role: 'system' as const, content: systemContent },
+        lastUserMsg,
+      ]
+    }
+  }
+
+  // 设置 SSE 响应头
+  res.setHeader('Content-Type', 'text/event-stream')
+  res.setHeader('Cache-Control', 'no-cache')
+  res.setHeader('Connection', 'keep-alive')
+  res.flushHeaders()
+
+  // 调试：记录发送给 Ollama 的消息长度
+  const totalChars = enrichedMessages.reduce((sum, m) => sum + (m.content?.length || 0), 0)
+  console.log(`[Chat] Sending to LLM: ${enrichedMessages.length} messages, ${totalChars} chars total`)
+  console.log(`[Chat] System prompt length: ${enrichedMessages.find(m => m.role === 'system')?.content?.length || 0} chars`)
+  console.log(`[Chat] History length: ${messages.length - 1} messages`)
+
+  const abortController = new AbortController()
+
+  let clientDisconnected = false
+  const onClose = () => {
+    if (!req.socket.destroyed) return
+    clientDisconnected = true
+    abortController.abort()
+  }
+  res.on('close', onClose)
+
+  const isClientDisconnected = () => clientDisconnected
+
+  try {
+    if (provider === 'openai') {
+      await streamOpenAI(res, enrichedMessages, model, baseUrl!, apiKey!, abortController, isClientDisconnected, endpoint || '/chat/completions', projectPath)
+    } else {
+      const host = ollamaHost || DEFAULT_OLLAMA_HOST
+      await streamOllama(res, enrichedMessages, model, host, abortController, isClientDisconnected, projectPath)
+    }
+  } catch (err: any) {
+    if (clientDisconnected || err.name === 'AbortError') return
+
+    const providerLabel = provider === 'openai' ? 'OpenAI API' : 'Ollama'
+    const msg =
+      err?.code === 'ECONNREFUSED'
+        ? `无法连接到 ${providerLabel} 服务`
+        : err?.message ?? '未知错误'
+
+    res.write(`data: ${JSON.stringify({ error: msg })}\n\n`)
+    res.end()
+  }
+})
+
+// ─── 图片/视频生成 ─────────────────────────────────────────
+
+/**
+ * POST /api/generate
+ * Body: { type?, prompt, model, baseUrl, apiKey, endpoint, n?, size?, ...extra }
+ * type: 'images' | 'videos' (default: 'images')
+ *
+ * 图片生成：同步返回 URL
+ * 视频生成：异步轮询，等到 completed 后返回视频 URL
+ */
+router.post('/generate', async (req, res) => {
+  const { type, prompt, model, baseUrl, apiKey, endpoint, n, size, ...extra } = req.body as {
+    type?: string
+    prompt?: string
+    model?: string
+    baseUrl?: string
+    apiKey?: string
+    endpoint?: string
+    n?: number
+    size?: string
+    [key: string]: any
+  }
+
+  if (!prompt || !baseUrl || !apiKey || !endpoint) {
+    res.status(400).json({ success: false, error: 'prompt, baseUrl, apiKey, endpoint are required' })
+    return
+  }
+
+  const normalizedBase = baseUrl.replace(/\/chat\/completions\/?$/i, '').replace(/\/+$/, '')
+  const url = `${normalizedBase}${endpoint}`
+  console.log(`[Generate] POST ${url} | type: ${type || 'images'} | model: ${model} | prompt: ${prompt.slice(0, 50)}...`)
+
+  try {
+    const body: Record<string, any> = { prompt, ...extra }
+    if (model) body.model = model
+    if (n) body.n = n
+    if (size) body.size = size
+
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(300000), // 5 分钟（视频创建 API 响应很慢）
+    })
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '')
+      console.error(`[Generate] Error ${response.status}: ${errText.slice(0, 300)}`)
+      res.json({ success: false, error: `API 返回 ${response.status}: ${errText.slice(0, 200)}` })
+      return
+    }
+
+    const data = await response.json() as any
+
+    // ── 视频生成：异步轮询 ──
+    if (type === 'videos' && data.video_id) {
+      console.log(`[Generate] Video task created: ${data.video_id}, polling...`)
+      const videoId = data.video_id
+      const pollUrl = `${normalizedBase.replace(/\/v1$/, '')}/agnesapi?video_id=${videoId}`
+      const maxPolls = 60 // 最多轮询 60 次 × 10 秒 = 10 分钟
+      const pollInterval = 10000
+
+      for (let i = 0; i < maxPolls; i++) {
+        await new Promise(r => setTimeout(r, pollInterval))
+
+        const pollResp = await fetch(pollUrl, {
+          headers: { 'Authorization': `Bearer ${apiKey}` },
+          signal: AbortSignal.timeout(30000),
+        })
+
+        if (!pollResp.ok) {
+          console.error(`[Generate] Poll failed: ${pollResp.status}`)
+          continue
+        }
+
+        const pollData = await pollResp.json() as any
+        const status = pollData.status
+        const progress = pollData.progress ?? 0
+        console.log(`[Generate] Poll ${i + 1}: status=${status}, progress=${progress}%`)
+
+        if (status === 'completed') {
+          const videoUrl = pollData.remixed_from_video_id
+          if (videoUrl) {
+            console.log(`[Generate] Video completed: ${videoUrl}`)
+            res.json({ success: true, data: [{ url: videoUrl }] })
+            return
+          }
+          res.json({ success: false, error: '视频生成完成但未返回 URL' })
+          return
+        }
+
+        if (status === 'failed') {
+          const errMsg = pollData.error?.message || '视频生成失败'
+          console.error(`[Generate] Video failed: ${errMsg}`)
+          res.json({ success: false, error: errMsg })
+          return
+        }
+        // queued / in_progress → 继续轮询
+      }
+
+      res.json({ success: false, error: '视频生成超时（10分钟）' })
+      return
+    }
+
+    // ── 图片生成：同步返回 ──
+    const results = data.data || data.results || [data]
+    console.log(`[Generate] Success: ${results.length} result(s)`)
+    res.json({ success: true, data: results })
+  } catch (err: any) {
+    const msg = err.name === 'TimeoutError' ? '生成超时' : err.message ?? '未知错误'
+    console.error('[Generate] Failed:', msg)
+    res.json({ success: false, error: msg })
+  }
+})
+
+export default router

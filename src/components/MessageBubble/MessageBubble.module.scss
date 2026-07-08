@@ -1,0 +1,275 @@
+.bubble {
+  display: flex;
+  gap: 12px;
+  padding: 4px 0;
+  max-width: 100%;
+
+  &.user {
+    flex-direction: row-reverse;
+    justify-content: flex-start;
+
+    .contentWrapper {
+      max-width: 85%;
+    }
+
+    .content {
+      background: var(--bg-bubble-user);
+      color: var(--text-on-accent);
+      border-radius: var(--radius-lg) var(--radius-lg) var(--radius-sm) var(--radius-lg);
+
+      &::selection {
+        background: var(--selection-user-bg, rgba(255, 255, 255, 0.3));
+        color: var(--selection-user-color, #ffffff);
+      }
+
+      &::-moz-selection {
+        background: var(--selection-user-bg, rgba(255, 255, 255, 0.3));
+        color: var(--selection-user-color, #ffffff);
+      }
+    }
+  }
+
+  &.assistant {
+    .content {
+      background: var(--bg-bubble-assistant);
+      color: var(--text-primary);
+      border-radius: var(--radius-lg) var(--radius-lg) var(--radius-lg) var(--radius-sm);
+      max-width: 85%;
+    }
+  }
+}
+
+.avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 4px;
+  overflow: hidden;
+
+  .user & {
+    background: var(--accent);
+    color: var(--text-on-accent);
+  }
+
+  .assistant & {
+    background: var(--bg-hover);
+    border: 1px solid var(--border);
+  }
+}
+
+.avatarImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.contentWrapper {
+  display: flex;
+  flex-direction: column;
+}
+
+.content {
+  padding: 10px 16px;
+  font-size: 14px;
+  line-height: 1.6;
+  word-break: break-word;
+  box-shadow: var(--shadow-sm);
+  overflow-x: hidden;
+  max-width: 100%;
+}
+
+.userImages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.userImage {
+  max-width: 200px;
+  max-height: 200px;
+  object-fit: cover;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+}
+
+.cursor {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  background: var(--accent);
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  animation: blink 0.8s infinite;
+}
+
+@keyframes blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+
+// ─── Waiting State ───
+.waiting {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.waitingLabel {
+  font-size: 12px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.waitingDots {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+
+  span {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    animation: dotBounce 1.4s ease-in-out infinite;
+
+    &:nth-child(2) { animation-delay: 0.16s; }
+    &:nth-child(3) { animation-delay: 0.32s; }
+  }
+}
+
+@keyframes dotBounce {
+  0%, 80%, 100% { transform: scale(0.6); opacity: 0.4; }
+  40% { transform: scale(1); opacity: 1; }
+}
+
+// ─── Copy All Button ───
+.copyAllBtn {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  border-radius: 4px;
+  transition: all 0.15s;
+  opacity: 0;
+  margin-top: 4px;
+
+  &:hover {
+    color: var(--text-secondary);
+    background: var(--bg-hover);
+  }
+}
+
+.contentWrapper:hover .copyAllBtn {
+  opacity: 1;
+}
+
+.user {
+  .copyAllBtn {
+    align-self: flex-end;
+  }
+}
+
+.assistant {
+  .copyAllBtn {
+    align-self: flex-start;
+  }
+}
+
+// ─── Thinking Block ───
+.thinkBlock {
+  margin-bottom: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: rgba(124, 92, 252, 0.04);
+  overflow: hidden;
+  transition: border-color 0.3s, background 0.3s;
+
+  &.thinkActive {
+    border-color: rgba(124, 92, 252, 0.3);
+    background: rgba(124, 92, 252, 0.06);
+  }
+}
+
+.thinkToggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: all 0.15s;
+
+  &:hover {
+    color: var(--text-secondary);
+    background: rgba(124, 92, 252, 0.06);
+  }
+}
+
+.thinkLabel {
+  flex: 1;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.thinkDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 0.3; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1); }
+}
+
+.thinkCheck {
+  color: #10b981;
+}
+
+.thinkContent {
+  padding: 0 12px 10px;
+  font-size: 13px;
+  color: var(--text-muted);
+  border-top: 1px solid var(--border);
+  line-height: 1.6;
+  max-height: 400px;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  word-break: break-word;
+  overflow-wrap: break-word;
+
+  pre {
+    overflow-x: hidden;
+    white-space: pre-wrap;
+    max-width: 100%;
+  }
+
+  code {
+    white-space: pre-wrap;
+    max-width: 100%;
+  }
+
+  div {
+    max-width: 100% !important;
+  }
+}

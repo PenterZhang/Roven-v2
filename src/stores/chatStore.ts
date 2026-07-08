@@ -1,0 +1,623 @@
+import { create } from 'zustand'
+import type { Conversation, Message, MessageContent, ContentPart, ActionState } from '@/types'
+import { streamChat } from '@/utils/streamChat'
+import { conversationApi, actionApi } from '@/utils/api'
+import { saveImageToServer, isImageFile, generateMedia, detectImageIntent, detectVideoIntent } from '@/utils/media'
+import { useModelStore } from './modelStore'
+import { useDraftStore } from './draftStore'
+
+let nextId = 1
+const uid = () => `id-${nextId++}-${Date.now()}`
+
+// 用于取消正在进行的流式请求
+let currentAbortController: AbortController | null = null
+
+interface ChatState {
+  conversations: Conversation[]
+  currentId: string | null
+  isStreaming: boolean
+  isLoading: boolean
+
+  // derived
+  currentConversation: () => Conversation | undefined
+
+  // actions
+  loadConversations: () => Promise<void>
+  createConversation: () => Promise<void>
+  switchConversation: (id: string) => void
+  deleteConversation: (id: string) => Promise<void>
+  sendMessage: (content: string) => Promise<void>
+  stopConversation: () => void
+  updateMessageAction: (messageId: string, action: ActionState) => void
+}
+
+export const useChatStore = create<ChatState>((set, get) => ({
+  conversations: [],
+  currentId: null,
+  isStreaming: false,
+  isLoading: false,
+
+  currentConversation: () => {
+    const { conversations, currentId } = get()
+    return conversations.find((c) => c.id === currentId)
+  },
+
+  loadConversations: async () => {
+    set({ isLoading: true })
+    try {
+      // 获取所有对话列表
+      const apiConversations = await conversationApi.list()
+
+      // 为每个对话加载消息
+      const conversations: Conversation[] = await Promise.all(
+        apiConversations.map(async (conv) => {
+          try {
+            const detail = await conversationApi.get(conv.id)
+            return {
+              id: detail.id,
+              title: detail.title,
+              messages: detail.messages.map((m) => ({
+                id: m.id,
+                role: m.role,
+                content: m.content,
+                thinking: m.thinking || undefined,
+                timestamp: new Date(m.created_at).getTime(),
+              })),
+              createdAt: new Date(conv.created_at).getTime(),
+              updatedAt: new Date(conv.updated_at).getTime(),
+            }
+          } catch {
+            // 如果加载失败，返回空消息的对话
+            return {
+              id: conv.id,
+              title: conv.title,
+              messages: [],
+              createdAt: new Date(conv.created_at).getTime(),
+              updatedAt: new Date(conv.updated_at).getTime(),
+            }
+          }
+        })
+      )
+
+      set({
+        conversations,
+        currentId: conversations[0]?.id ?? null,
+        isLoading: false,
+      })
+    } catch (err) {
+      console.error('Failed to load conversations:', err)
+      set({ isLoading: false })
+    }
+  },
+
+  createConversation: async () => {
+    const id = uid()
+    const conv: Conversation = {
+      id,
+      title: '新对话',
+      messages: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }
+
+    // 先更新本地状态
+    set((s) => ({
+      conversations: [conv, ...s.conversations],
+      currentId: id,
+    }))
+
+    // 同步到后端
+    try {
+      await conversationApi.create(id, '新对话')
+    } catch (err) {
+      console.error('Failed to create conversation:', err)
+    }
+  },
+
+  switchConversation: (id) => {
+    set({ currentId: id })
+  },
+
+  deleteConversation: async (id) => {
+    // 先更新本地状态
+    set((s) => {
+      const filtered = s.conversations.filter((c) => c.id !== id)
+      return {
+        conversations: filtered,
+        currentId:
+          s.currentId === id
+            ? filtered[0]?.id ?? null
+            : s.currentId,
+      }
+    })
+
+    // 同步到后端
+    try {
+      await conversationApi.delete(id)
+    } catch (err) {
+      console.error('Failed to delete conversation:', err)
+    }
+  },
+
+  sendMessage: async (content) => {
+    let { currentId, conversations } = get()
+
+    // 没有会话时自动创建
+    if (!currentId) {
+      const id = uid()
+      const conv: Conversation = {
+        id,
+        title: '新对话',
+        messages: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }
+      set((s) => ({
+        conversations: [conv, ...s.conversations],
+        currentId: id,
+      }))
+      currentId = id
+      conversations = get().conversations
+
+      // 同步创建对话到后端
+      try {
+        await conversationApi.create(id, '新对话')
+      } catch (err) {
+        console.error('Failed to create conversation:', err)
+      }
+    }
+
+    // 检查图片附件，构建多模态内容
+    const { currentAttachedFiles } = useDraftStore.getState()
+    const imageFiles = currentAttachedFiles.filter(f => isImageFile(f.name) && f.dataUrl)
+    let userContent: MessageContent = content
+
+    if (imageFiles.length > 0) {
+      const parts: ContentPart[] = []
+      // 先加图片
+      for (const img of imageFiles) {
+        parts.push({ type: 'image_url', image_url: { url: img.dataUrl! } })
+      }
+      // 再加文字（如果有）
+      if (content.trim()) {
+        parts.push({ type: 'text', text: content })
+      }
+      userContent = parts
+
+      // 异步保存图片到服务器（不阻塞发送）
+      for (const img of imageFiles) {
+        saveImageToServer(img.dataUrl!, img.name).catch(err => {
+          console.error('[chatStore] failed to save image:', err)
+        })
+      }
+    }
+
+    const userMsg: Message = {
+      id: uid(),
+      role: 'user',
+      content: userContent,
+      timestamp: Date.now(),
+    }
+
+    const assistantMsg: Message = {
+      id: uid(),
+      role: 'assistant',
+      content: '',
+      timestamp: Date.now(),
+    }
+
+    const title = conversations.find((c) => c.id === currentId)?.messages.length === 0
+      ? content.slice(0, 30) || '新对话'
+      : undefined
+
+    // append user msg + placeholder assistant msg
+    set({
+      isStreaming: true,
+      conversations: conversations
+        .map((c) =>
+          c.id === currentId
+            ? {
+                ...c,
+                title: title ?? c.title,
+                messages: [...c.messages, userMsg, assistantMsg],
+                updatedAt: Date.now(),
+              }
+            : c
+        )
+        .sort((a, b) => b.updatedAt - a.updatedAt),
+    })
+
+    // 同步用户消息到后端
+    try {
+      await conversationApi.addMessage(currentId!, {
+        messageId: userMsg.id,
+        role: 'user',
+        content,
+      })
+
+      // 同步助手占位消息
+      await conversationApi.addMessage(currentId!, {
+        messageId: assistantMsg.id,
+        role: 'assistant',
+        content: '',
+      })
+
+      // 如果标题更新了，同步到后端
+      if (title) {
+        await conversationApi.update(currentId!, title)
+      }
+    } catch (err) {
+      console.error('Failed to sync messages:', err)
+    }
+
+    // ─── Action 意图检测 ───
+    const { projectFolder } = useDraftStore.getState()
+    if (projectFolder?.folderPath) {
+      try {
+        const actionRes = await actionApi.propose(projectFolder.folderPath, content)
+        if (actionRes.success && actionRes.data) {
+          const { intent, plan } = actionRes.data
+
+          if (intent.type === 'ambiguous' && intent.ambiguousSymbols) {
+            // 歧义：让用户选择
+            const actionState: ActionState = {
+              type: 'ambiguous',
+              oldName: intent.oldName!,
+              newName: intent.newName!,
+              symbols: intent.ambiguousSymbols,
+              status: 'pending',
+            }
+            set((s) => ({
+              isStreaming: false,
+              conversations: s.conversations.map((c) =>
+                c.id === currentId
+                  ? {
+                      ...c,
+                      messages: c.messages.map((m) =>
+                        m.id === assistantMsg.id ? { ...m, content: `找到 ${intent.ambiguousSymbols!.length} 个同名符号 "${intent.oldName}"`, action: actionState } : m
+                      ),
+                    }
+                  : c
+              ),
+            }))
+            return
+          }
+
+          if (intent.type === 'rename' && plan) {
+            // Rename：展示 proposal
+            const actionState: ActionState = {
+              type: 'proposal',
+              source: 'rename',
+              planId: plan.id,
+              oldName: intent.oldName!,
+              newName: intent.newName!,
+              risk: plan.risk,
+              riskReasons: plan.impact.riskReasons || [],
+              definitions: plan.impact.definitions || 0,
+              references: plan.impact.references || 0,
+              files: plan.impact.files,
+              diffs: plan.patches.map((p) => ({
+                filePath: p.filePath,
+                before: p.originalContent,
+                after: p.modifiedContent,
+                edits: p.edits,
+              })),
+              status: 'pending',
+            }
+            set((s) => ({
+              isStreaming: false,
+              conversations: s.conversations.map((c) =>
+                c.id === currentId
+                  ? {
+                      ...c,
+                      messages: c.messages.map((m) =>
+                        m.id === assistantMsg.id ? { ...m, content: `重命名 ${intent.oldName} → ${intent.newName}`, action: actionState } : m
+                      ),
+                    }
+                  : c
+              ),
+            }))
+            return
+          }
+
+          // query 或 ai_edit → 继续走普通聊天
+        }
+      } catch (err) {
+        // Action API 失败时降级到普通聊天
+        console.warn('[Action] Propose failed, falling back to chat:', err)
+      }
+    }
+
+    // 创建 AbortController 用于取消请求
+    const abortController = new AbortController()
+    currentAbortController = abortController
+
+    // 获取当前模型配置
+    const { localModel, localModels, activeModel, onlineModels, providers } = useModelStore.getState()
+
+    console.log(`[chatStore] ActiveModel:`, activeModel)
+    console.log(`[chatStore] OnlineModels:`, onlineModels.map(m => ({ id: m.id, provider: m.provider, modelName: m.modelName })))
+    console.log(`[chatStore] Providers:`, Object.keys(providers))
+
+    const onlineEntry = activeModel.source === 'online'
+      ? onlineModels.find(m => m.id === activeModel.ref)
+      : undefined
+    const provider = onlineEntry ? providers[onlineEntry.provider] : undefined
+    const isOnline = !!onlineEntry && !!provider && !!provider.baseUrl
+
+    // 本地模型：优先使用 localModel，如果为空则从 localModels 中获取第一个
+    const defaultLocalModel = localModels.length > 0 ? localModels[0].name : 'gemma4:26b'
+    const model = isOnline ? onlineEntry!.modelName : (localModel || defaultLocalModel)
+
+    console.log(`[chatStore] Model selection: isOnline=${isOnline}, onlineEntry=${onlineEntry ? 'found' : 'not found'}, provider=${provider ? 'found' : 'not found'}, selectedModel="${model}"`)
+
+    // 构建消息历史（不含当前 assistant 占位）
+    // 限制历史长度，避免 Prefill 过慢
+    const MAX_HISTORY_MESSAGES = 6  // 最多保留最近 6 条消息（3 轮对话）
+    const MAX_HISTORY_CHARS = 4000  // 最多 4000 字符
+    const conv = get().conversations.find((c) => c.id === currentId)
+    const allMessages = (conv?.messages ?? [])
+      .filter((m) => m.id !== assistantMsg.id)
+      .map((m) => ({ role: m.role, content: m.content }))
+
+    // 截断历史：保留最近的消息，但不超过字符限制
+    let historyMessages = allMessages.slice(-MAX_HISTORY_MESSAGES)
+    let totalChars = historyMessages.reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0)
+    while (totalChars > MAX_HISTORY_CHARS && historyMessages.length > 2) {
+      // 移除最旧的消息（保留第一条 user 消息作为上下文）
+      historyMessages = [historyMessages[0], ...historyMessages.slice(2)]
+      totalChars = historyMessages.reduce((sum, m) => sum + (typeof m.content === 'string' ? m.content.length : 0), 0)
+    }
+
+    // 获取项目路径（如果有关联项目，上面已声明 projectFolder）
+    const projectPath = projectFolder?.folderPath
+
+    // ─── 图片/视频生成意图检测 ───
+    const isImageGen = isOnline && detectImageIntent(content) && provider!.endpoints?.images
+    const isVideoGen = isOnline && detectVideoIntent(content) && provider!.endpoints?.videos
+
+    // 在 if/else 之前声明，两个分支都需要
+    let finalContent = ''
+    let finalThinking = ''
+
+    if (isImageGen || isVideoGen) {
+      const endpoint = isImageGen ? provider!.endpoints!.images! : provider!.endpoints!.videos!
+      const genModel = isImageGen
+        ? (provider!.endpointModels?.images || model)
+        : (provider!.endpointModels?.videos || model)
+
+      // 先显示等待提示
+      const waitingMsg = isImageGen ? '🎨 正在生成图片...' : '🎬 正在生成视频，请稍候（可能需要几分钟）...'
+      set((s) => ({
+        conversations: s.conversations.map((c) =>
+          c.id === currentId
+            ? {
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === assistantMsg.id ? { ...m, content: waitingMsg } : m
+                ),
+              }
+            : c
+        ),
+      }))
+
+      try {
+        const results = await generateMedia({
+          type: isImageGen ? 'images' : 'videos',
+          prompt: content,
+          model: genModel,
+          baseUrl: provider!.baseUrl,
+          apiKey: provider!.apiKey || '',
+          endpoint,
+        })
+
+        // 构建助手回复
+        let generatedContent = ''
+        for (const result of results) {
+          const url = result.url || (result.b64_json ? `data:image/png;base64,${result.b64_json}` : '')
+          if (url) {
+            generatedContent += isImageGen
+              ? `![generated](${url})\n\n`
+              : `![video](${url})\n\n`
+          }
+        }
+
+        finalContent = generatedContent || '生成完成，但未返回结果。'
+        finalThinking = ''
+
+        set((s) => ({
+          conversations: s.conversations.map((c) =>
+            c.id === currentId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === assistantMsg.id ? { ...m, content: finalContent } : m
+                  ),
+                }
+              : c
+          ),
+        }))
+      } catch (err: any) {
+        finalContent = `⚠️ 生成失败：${err?.message ?? '未知错误'}`
+        set((s) => ({
+          conversations: s.conversations.map((c) =>
+            c.id === currentId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === assistantMsg.id ? { ...m, content: finalContent } : m
+                  ),
+                }
+              : c
+          ),
+        }))
+      }
+    } else {
+    // ─── 普通聊天：流式读取 ───
+
+    try {
+      const streamOptions = isOnline
+        ? { provider: 'openai' as const, baseUrl: provider!.baseUrl, apiKey: provider!.apiKey, endpoint: provider!.endpoints?.chat || '/chat/completions' }
+        : { provider: 'ollama' as const }
+
+      // 用 rAF 合并高频 chunk，每帧只更新一次 UI
+      let pendingContent = ''
+      let pendingThinking = ''
+      let rafId: number | null = null
+
+      const flushUpdate = () => {
+        if (!pendingContent && !pendingThinking) return
+        const addContent = pendingContent
+        const addThinking = pendingThinking
+        pendingContent = ''
+        pendingThinking = ''
+        set((s) => ({
+          conversations: s.conversations.map((c) =>
+            c.id === currentId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === assistantMsg.id
+                      ? {
+                          ...m,
+                          content: m.content + addContent,
+                          thinking: (m.thinking ?? '') + addThinking,
+                        }
+                      : m
+                  ),
+                  updatedAt: Date.now(),
+                }
+              : c
+          ),
+        }))
+      }
+
+      // 接收 SSE 中的 action 元数据（investigate 流程的 diff 提案）
+      let sseAction: ActionState | undefined
+
+      for await (const chunk of streamChat(historyMessages, model, streamOptions, abortController.signal, projectPath)) {
+        if (chunk.content) {
+          finalContent += chunk.content
+          pendingContent += chunk.content
+        }
+        if (chunk.thinking) {
+          finalThinking += chunk.thinking
+          pendingThinking += chunk.thinking
+        }
+        if (chunk.action) {
+          sseAction = chunk.action
+        }
+
+        if (rafId === null) {
+          rafId = requestAnimationFrame(() => {
+            rafId = null
+            flushUpdate()
+          })
+        }
+      }
+      // 流结束后 flush 剩余内容
+      if (rafId !== null) cancelAnimationFrame(rafId)
+      flushUpdate()
+
+      // 如果 SSE 携带了 action（investigate diff 提案），设置到消息上
+      if (sseAction) {
+        set((s) => ({
+          conversations: s.conversations.map((c) =>
+            c.id === currentId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === assistantMsg.id ? { ...m, action: sseAction } : m
+                  ),
+                }
+              : c
+          ),
+        }))
+      }
+    } catch (err: any) {
+      // 如果是用户主动取消，不显示错误
+      if (err.name === 'AbortError') {
+        // 取消时删除助手占位消息
+        set((s) => ({
+          conversations: s.conversations.map((c) =>
+            c.id === currentId
+              ? {
+                  ...c,
+                  messages: c.messages.filter((m) => m.id !== assistantMsg.id),
+                }
+              : c
+          ),
+        }))
+
+        // 只删除当前这条助手消息，保留历史
+        try {
+          await conversationApi.deleteMessage(currentId!, assistantMsg.id)
+        } catch (e) {
+          console.error('Failed to cleanup after abort:', e)
+        }
+
+        return
+      }
+      // 错误时在 assistant 消息中显示错误信息
+      const errorMsg = err?.message ?? '通信失败'
+      finalContent = `⚠️ ${errorMsg}`
+      set((s) => ({
+        conversations: s.conversations.map((c) =>
+          c.id === currentId
+            ? {
+                ...c,
+                messages: c.messages.map((m) =>
+                  m.id === assistantMsg.id
+                    ? { ...m, content: finalContent }
+                    : m
+                ),
+              }
+            : c
+        ),
+      }))
+    } finally {
+      currentAbortController = null
+      set({ isStreaming: false })
+
+      // 流式完成后，更新后端的助手消息
+      if (finalContent || finalThinking) {
+        try {
+          await conversationApi.updateMessage(currentId!, assistantMsg.id, {
+            content: finalContent,
+            thinking: finalThinking || undefined,
+          })
+        } catch (err) {
+          console.error('Failed to update assistant message:', err)
+        }
+      }
+    }
+    } // end else (normal chat)
+  },
+
+  stopConversation: () => {
+    // 只需取消正在进行的请求
+    // sendMessage 的 AbortError catch 和 finally 块会处理后续清理：
+    // - 移除助手占位消息
+    // - 重新同步用户消息到后端
+    // - 设置 isStreaming = false
+    if (currentAbortController) {
+      currentAbortController.abort()
+      currentAbortController = null
+    }
+  },
+
+  updateMessageAction: (messageId, action) => {
+    set((s) => ({
+      conversations: s.conversations.map((c) =>
+        c.id === s.currentId
+          ? {
+              ...c,
+              messages: c.messages.map((m) =>
+                m.id === messageId ? { ...m, action } : m
+              ),
+            }
+          : c
+      ),
+    }))
+  },
+}))
