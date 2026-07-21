@@ -166,6 +166,7 @@ Implemented on 2026-07-20:
 - P1-2: User expectation rules are now rendered as heuristic expectations, not facts.
 - P1-3: EvidenceFormatter now emits compact `CAUSAL PATH FRONTIER`, uses the minimal-evidence answer protocol, and owns canonical symbol rendering through `CANONICAL SYMBOL RENDERING`.
 - P1-4: Generic prompts and evidence formatting no longer hardcode the `report-jingjie` unit-conversion case; domain vocabulary is isolated in `domainHeuristics.ts` as weak routing hints.
+- P1-6: Humanized Answer Presenter first pass adds a `HUMAN ANSWER SEED` and changes open-answer output from protocol-style five sections to user-facing four sections: conclusion first, why, next step, evidence.
 - P2-1: ReasoningProtocol now defaults to a compact prompt path built around `MINIMAL EVIDENCE PROTOCOL`. Full evidence context is available with `ROVEN_FULL_REASONING_PROMPT=1`; full debug logging remains gated behind `ROVEN_DEBUG_PROMPT=1`.
 - P2-3: Prompt hard-compact pass reduced the system prompt to short hard rules, removed redundant compact sections, and caps investigate generation with Ollama `num_predict=2048`.
 - P2-2: Field paths in gap/question sections are wrapped as code literals, e.g. `report.tir.*_value`.

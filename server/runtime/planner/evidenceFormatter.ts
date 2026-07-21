@@ -936,6 +936,27 @@ function renderMinimalEvidenceProtocol(
     parts.push(`- [${topQuestion.id}] ${topQuestion.question}`)
   }
 
+  if (derivedBoundary || blockingUnknown || knownSupport.length > 0 || topQuestion) {
+    parts.push('HUMAN ANSWER SEED:')
+    if (blockingUnknown) {
+      const boundaryText = blockingUnknown.boundaryText ?? blockingUnknown.canonicalText
+      parts.push(`- 结论先说: 现在最该查的是 ${boundaryText}。`)
+    } else if (derivedBoundary) {
+      parts.push(`- 结论先说: ${derivedBoundary.canonicalText}`)
+    }
+    if (derivedBoundary) {
+      parts.push(`- 为什么: ${derivedBoundary.canonicalText}`)
+    } else if (knownSupport.length > 0 && blockingUnknown) {
+      parts.push(`- 为什么: 已有证据能确认代码行为，但 ${blockingUnknown.canonicalText}`)
+    }
+    if (topQuestion) {
+      parts.push(`- 下一步: ${topQuestion.question}`)
+    }
+    if (minimumEvidence.length > 0) {
+      parts.push(`- 依据: ${minimumEvidence.map(fact => `[${fact.id}] ${fact.canonicalText}${fact.evidence ? ` (${fact.evidence})` : ''}`).join('；')}`)
+    }
+  }
+
   return parts.join('\n')
 }
 

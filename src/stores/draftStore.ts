@@ -49,6 +49,7 @@ interface DraftState {
   addFiles: (files: AttachedFile[]) => void
   removeFile: (fileId: string) => void
   clearCurrentDraft: () => void
+  removeConversationDraft: (conversationId: string) => void
   saveDraft: () => Promise<void>
   loadDraft: (conversationId: string) => Promise<void>
   setProjectFolder: (folder: AttachedFile | null) => void
@@ -68,7 +69,7 @@ export const useDraftStore = create<DraftState>((set, get) => ({
 
   setCurrentDraft: (conversationId) => {
     if (!conversationId) {
-      set({ currentInputText: '', currentAttachedFiles: [] })
+      set({ currentInputText: '', currentAttachedFiles: [], projectFolder: null })
       return
     }
 
@@ -212,13 +213,26 @@ export const useDraftStore = create<DraftState>((set, get) => ({
         drafts: newDrafts,
         currentInputText: '',
         currentAttachedFiles: [],
+        projectFolder: null,
       })
+      try { localStorage.removeItem(`roven-project-${currentId}`) } catch {}
 
       // 删除后端草稿
       conversationApi.deleteDraft(currentId).catch((err) => {
         console.error('Failed to delete draft:', err)
       })
     }
+  },
+
+  removeConversationDraft: (conversationId) => {
+    const { drafts } = get()
+    const newDrafts = { ...drafts }
+    delete newDrafts[conversationId]
+    set({ drafts: newDrafts })
+    try { localStorage.removeItem(`roven-project-${conversationId}`) } catch {}
+    conversationApi.deleteDraft(conversationId).catch((err) => {
+      console.error('Failed to delete draft:', err)
+    })
   },
 
   setProjectFolder: (folder) => {

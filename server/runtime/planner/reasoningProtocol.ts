@@ -71,8 +71,8 @@ const REASONING_PROMPT = `基于下方代码事实，定位问题根因并给出
 /** Streaming investigate prompt: consume anchored question + layered evidence. */
 const SINGLE_SHOT_PROMPT = `中文回答。只基于给定证据，不补造。
 规则：
-1. 优先使用 MINIMAL EVIDENCE PROTOCOL；复制或轻微压缩其中的 Answer seed、最小依据、最小缺失证据、下一问。
-2. 任一 closure 为 OPEN 时，只输出五段：当前能回答、当前最可疑边界、最小依据、最小缺失证据、下一问；不输出确定根因或 diff。
+1. 优先使用 MINIMAL EVIDENCE PROTOCOL 的 HUMAN ANSWER SEED；复制或轻微压缩，不重新推理。
+2. 任一 closure 为 OPEN 时，只输出四段：结论先说、为什么、下一步、依据；不输出确定根因或 diff。
 3. KNOWN 不能写成未知；UNKNOWN 不能补成已知。类型、number、UI 文案、启发式都不能证明外部契约。
 4. D* / T* 可作事实；S* / I* 仅辅助。关键判断必须引用证据编号。
 5. 已知代码行为不等于业务正确；已确认行为不要再作为同级可疑候选。

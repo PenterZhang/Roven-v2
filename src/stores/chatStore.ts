@@ -119,17 +119,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   deleteConversation: async (id) => {
+    const { currentId, conversations } = get()
+    const filtered = conversations.filter((c) => c.id !== id)
+    const nextCurrentId = currentId === id ? filtered[0]?.id ?? null : currentId
+
     // 先更新本地状态
-    set((s) => {
-      const filtered = s.conversations.filter((c) => c.id !== id)
-      return {
-        conversations: filtered,
-        currentId:
-          s.currentId === id
-            ? filtered[0]?.id ?? null
-            : s.currentId,
-      }
+    set({
+      conversations: filtered,
+      currentId: nextCurrentId,
     })
+
+    const draftStore = useDraftStore.getState()
+    draftStore.removeConversationDraft(id)
+    if (currentId === id) {
+      draftStore.setCurrentDraft(nextCurrentId)
+    }
 
     // 同步到后端
     try {
