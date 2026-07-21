@@ -13,6 +13,8 @@ import { resolveUsage } from './usageResolver.js'
 import type { UsageResolution } from './usageResolver.js'
 import { resolveComponent, resolveComponents, detectFrameworks } from './componentRegistry.js'
 import type { ComponentInfo, FrameworkInfo } from './componentRegistry.js'
+import { buildCodeEditContext } from './edit/index.js'
+import type { EditContextResult } from './edit/index.js'
 import { TraversalEngine } from '../../core/traversal.js'
 import type { Entity, EvidenceFlowNode, EvidenceGap, LookupSymbolResult, LookupComponentResult, VariableKnowledge, ResolutionStatus } from '../../planner/types.js'
 
@@ -76,7 +78,7 @@ export class CodeRuntime implements Runtime {
     return {
       name: this.name,
       description: '代码智能：符号索引、引用追踪',
-      queryTypes: ['findSymbol', 'findReferences', 'findCallers', 'findDependencies', 'getSymbolCard', 'getSymbolCardsBatch', 'resolveUsage', 'resolveComponent', 'resolveComponents', 'detectFrameworks'],
+      queryTypes: ['findSymbol', 'findReferences', 'findCallers', 'findDependencies', 'getSymbolCard', 'getSymbolCardsBatch', 'resolveUsage', 'resolveComponent', 'resolveComponents', 'detectFrameworks', 'locateEditTargets'],
       actionTypes: ['reindex'],
     }
   }
@@ -261,9 +263,22 @@ export class CodeRuntime implements Runtime {
         const result = detectFrameworks(this.rootPath!)
         return { success: true, data: result }
       }
+      case 'locateEditTargets': {
+        const message = query.message as string
+        if (!message) return { success: false, error: 'message is required' }
+        const result = await this.buildEditContext(message)
+        return { success: true, data: result }
+      }
       default:
         return { success: false, error: `Unknown query type: ${query.type}` }
     }
+  }
+
+  async buildEditContext(message: string): Promise<EditContextResult> {
+    if (!this.rootPath) {
+      return { mentionedFiles: [], targets: [], prompt: '' }
+    }
+    return buildCodeEditContext(this.rootPath, message)
   }
 
   /**

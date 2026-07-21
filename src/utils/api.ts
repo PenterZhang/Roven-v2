@@ -234,7 +234,7 @@ export const actionApi = {
     })
   },
 
-  /** 回滚 patches（反转 edits 撤销修改） */
+  /** 回滚 patches（传原始 edits；服务端负责反转撤销） */
   rollbackPatches(rootPath: string, patches: Array<{ filePath: string; edits: Array<{ oldText: string; newText: string }> }>): Promise<{ success: boolean; errors: string[] }> {
     return request('/action/rollback-patches', {
       method: 'POST',

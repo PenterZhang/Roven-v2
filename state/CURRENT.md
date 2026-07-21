@@ -1,6 +1,6 @@
 # Roven Current State
 
-Updated: 2026-07-20
+Updated: 2026-07-21
 
 This file is the single entry point for the current project state. Older state files were moved to `state/archive/2026-07-legacy/` and should be treated as historical context, not as current truth.
 
@@ -167,9 +167,19 @@ Implemented on 2026-07-20:
 - P1-3: EvidenceFormatter now emits compact `CAUSAL PATH FRONTIER`, uses the minimal-evidence answer protocol, and owns canonical symbol rendering through `CANONICAL SYMBOL RENDERING`.
 - P1-4: Generic prompts and evidence formatting no longer hardcode the `report-jingjie` unit-conversion case; domain vocabulary is isolated in `domainHeuristics.ts` as weak routing hints.
 - P1-6: Humanized Answer Presenter first pass adds a `HUMAN ANSWER SEED` and changes open-answer output from protocol-style five sections to user-facing four sections: conclusion first, why, next step, evidence.
+- UI-1: Deleting the current conversation now immediately clears or switches `draftStore` state, including `projectFolder`; deleted conversation project records are also removed from `localStorage` via `removeConversationDraft`.
+- UI-2: Pending diff/action proposal cancel now dismisses the proposal by clearing `message.action`; previously the cancel button had no click handler.
+- UI-3: Bare unified diffs emitted by the model are now detected as fix proposals, not just fenced diff code blocks. When a fix proposal is attached, the raw diff text is stripped from the assistant message body so the ActionProposal card owns apply / rollback / cancel.
+- UI-4: The temporary `fileContext.ts` prompt-injection path was removed. Targeted non-rename edits now start from `CodeRuntime.buildEditContext()`, which returns runtime-selected edit target blocks instead of first-N-line file snippets.
+- UI-5: The generic code-edit prompt no longer advertises internal action JSON / `roven-action` output. JSON replacement and natural-language old/new guessing are disabled in the chat route; only valid unified diffs can become fix proposals.
+- UI-6: `DiffEngine.validatePatches()` now rejects unsafe fix proposals before they reach the UI, including small tasks that accidentally become large/whole-file diffs.
+- UI-7: `DiffEngine` now rejects insertion-only hunks / empty `oldText` edits. This prevents LLM diffs that only add lines from being applied at byte offset 0 and inserting code before `<template>` or the file header.
+- UI-8: Code-edit prompts now tell the model that insertions must be represented as replacing the full located target block, not as insertion-only hunks. The chat UI also strips raw diff/action text even when no valid ActionProposal is created, so invalid diffs do not remain as plain assistant text or get persisted.
+- AiEdit-1: A first-pass CodeRuntime edit branch lives under `server/runtime/runtimes/code/edit/`. It currently supports explicit file-path extraction plus block/line targets for watch blocks, catch/error blocks, function-ish blocks, template lines, style lines, and generic anchor lines. This is an initial Runtime-owned replacement for the deleted `fileContext.ts`旁路, not a complete semantic edit engine yet.
 - P2-1: ReasoningProtocol now defaults to a compact prompt path built around `MINIMAL EVIDENCE PROTOCOL`. Full evidence context is available with `ROVEN_FULL_REASONING_PROMPT=1`; full debug logging remains gated behind `ROVEN_DEBUG_PROMPT=1`.
 - P2-3: Prompt hard-compact pass reduced the system prompt to short hard rules, removed redundant compact sections, and caps investigate generation with Ollama `num_predict=2048`.
 - P2-2: Field paths in gap/question sections are wrapped as code literals, e.g. `report.tir.*_value`.
+- Rename-1: Vue SFC rename references are now mapped from absolute `.vue` line numbers to `<script>`-relative line indexes before replacement. This fixes rename diffs that found DB references but only patched the definition file.
 
 ## Current Known Issues
 
@@ -485,15 +495,97 @@ Current implementation:
 - Gap targets, contract fields, and highest-value questions wrap field paths in backticks.
 - Example: `report.tir.*_value`.
 
+### P2-4: Dynamic Prompt / Prompt Skills Runtime
+
+Status: proposed, not implemented.
+
+Observed issue:
+
+Prompt injection is currently too coarse:
+
+- ordinary chat can receive the full Action Layer prompt even when no code edit is needed;
+- investigate always receives the same single-shot reasoning prompt;
+- diff output rules, evidence discipline, action capability, and project context rules are mixed together;
+- some requests do not need most of these instructions, which increases prompt tokens and can bias model output.
+
+Proposed direction:
+
+Use a deterministic Prompt Runtime / Prompt Skill Registry before considering model-selected skills.
+
+Desired flow:
+
+```text
+User Message
+  -> IntentClassifier
+  -> TaskProfile
+  -> Prompt Skill Runtime
+  -> selected prompt sections only
+  -> LLM
+```
+
+Initial prompt skills:
+
+- `core-grounding`: minimal always-on rules; answer in Chinese, use provided context only, state missing information when needed.
+- `evidence-answer`: AtA / investigate rules; minimal proof set, blocking unknown, highest-value next question.
+- `diff-output`: only for explicit non-rename code edits with target file context; unified diff rules and no internal JSON.
+- `rename-action`: rename intent; should prefer tool/action pipeline and avoid large LLM prompt where possible.
+- `lookup-symbol`: symbol explanation / lookup context.
+- `project-context`: project metadata / targeted snippets / indexed evidence.
+
+Important boundary:
+
+The first implementation should not let the LLM choose skills. Skill selection should be rule-based from `TaskProfile` fields such as:
+
+```ts
+intent: chat | lookup | investigate | edit | rename
+needsCodeChange: boolean
+needsDiff: boolean
+hasEvidenceGraph: boolean
+hasExplicitFileContext: boolean
+answerMode: minimal | diagnosis | patch
+```
+
+Expected benefit:
+
+- reduce unnecessary system prompt tokens;
+- keep diff rules out of non-edit answers;
+- keep AtA evidence discipline only where relevant;
+- make prompt behavior easier to audit and test.
+
+### AiEdit Current Follow-ups
+
+Status: open follow-up items after the first usable AiEdit / diff baseline.
+
+Current baseline:
+
+- Rename diff, single-line template replacement, catch-block insertion, rollback/cancel, unsafe patch rejection, and invalid raw diff cleanup are now mostly usable.
+- CodeRuntime owns the first-pass edit target selection through `server/runtime/runtimes/code/edit/`.
+- LLM should now generate block-replacement unified diffs from runtime-selected targets, not find arbitrary code itself.
+
+Open items:
+
+1. `AiEdit-Test-1`: add a minimal regression test set for the edit branch.
+   - Status: not implemented.
+   - Cases to cover: rename, single-line template replacement, multi-file duplicate `watch(() => { getPageSum(); })` removal, catch-block insertion, and function expression replacement.
+   - Reason: these are the currently validated manual scenarios; they should become guardrails before larger edit extraction changes.
+
+2. `AiEdit-Error-1`: surface concrete DiffEngine rejection reasons to the UI.
+   - Status: not implemented.
+   - Current behavior: invalid diffs are stripped and replaced with a generic "未通过校验" message.
+   - Desired behavior: show actionable reasons such as insertion-only hunk, empty `oldText`, too-large patch, or old text not found.
+
+3. `PromptRuntime-1`: implement deterministic dynamic prompt selection.
+   - Status: proposed, wait until the edit regression baseline is stable.
+   - Current behavior: prompt sections are reduced but still manually gated in `chat.ts`.
+   - Desired behavior: a rule-based `TaskProfile -> Prompt Skill Runtime -> selected prompt sections` path, without letting the LLM choose prompt skills.
+
 ## Near-Term Priority
 
 Recommended order:
 
-1. P0-1: Fix entity typing: separate semantic entities such as `TIR` from code symbols.
-2. P0-2 / P0-3: Fix runtime status truthfulness: CodeRuntime cache/index source and GitRuntime failure state.
-3. P1-1: Tighten ContextBuilder ownership and logging.
-4. P1-2: Convert expectation rules into explicit heuristic/hypothesis layer.
-5. P2-1: Start token reduction after the above correctness issues are stable.
+1. `AiEdit-Test-1`: lock the current working manual edit cases into regression tests.
+2. `AiEdit-Error-1`: return and display precise patch rejection reasons.
+3. `PromptRuntime-1`: move prompt selection into a deterministic runtime after edit behavior is stable.
 
 ## Archived Files
 

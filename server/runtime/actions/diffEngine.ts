@@ -30,6 +30,49 @@ interface InternalEdit extends CodeEdit {
 export class DiffEngine {
   constructor(private rootPath: string) {}
 
+  validatePatches(
+    patches: FilePatch[],
+    options: { maxChangedLines?: number; maxChangedRatio?: number } = {},
+  ): { ok: boolean; errors: string[] } {
+    const maxChangedLines = options.maxChangedLines ?? 120
+    const maxChangedRatio = options.maxChangedRatio ?? 0.35
+    const errors: string[] = []
+
+    for (const patch of patches) {
+      const oldLineCount = Math.max(1, patch.originalContent.split('\n').length)
+      let addedLines = 0
+      let removedLines = 0
+
+      for (const part of diffLines(patch.originalContent, patch.modifiedContent)) {
+        const lineCount = part.value.split('\n').length - (part.value.endsWith('\n') ? 1 : 0)
+        if (part.added) addedLines += lineCount
+        if (part.removed) removedLines += lineCount
+      }
+
+      const changedLines = addedLines + removedLines
+      const changedRatio = changedLines / oldLineCount
+      if (changedLines > maxChangedLines) {
+        errors.push(`${patch.filePath}: changed ${changedLines} lines, exceeds ${maxChangedLines}`)
+      }
+      if (changedRatio > maxChangedRatio) {
+        errors.push(`${patch.filePath}: changed ${(changedRatio * 100).toFixed(1)}% of file, exceeds ${(maxChangedRatio * 100).toFixed(0)}%`)
+      }
+      for (const edit of patch.edits) {
+        if (edit.oldText.length === 0) {
+          errors.push(`${patch.filePath}: empty oldText edit is not supported`)
+          continue
+        }
+        const editOldLines = edit.oldText.split('\n').length
+        const editNewLines = edit.newText.split('\n').length
+        if (editOldLines + editNewLines > maxChangedLines) {
+          errors.push(`${patch.filePath}: single edit is too large (${editOldLines + editNewLines} lines)`)
+        }
+      }
+    }
+
+    return { ok: errors.length === 0, errors }
+  }
+
   /**
    * 从 LLM 输出中提取 unified diff 并转为 FilePatch[]
    *
@@ -202,6 +245,10 @@ export class DiffEngine {
   private hunksToEdits(hunks: Hunk[]): CodeEdit[] {
     const edits: CodeEdit[] = []
     for (const hunk of hunks) {
+      if (hunk.removedLines.length === 0) {
+        console.warn(`[DiffEngine] insertion-only hunk is not supported yet, skipping (oldStart=${hunk.oldStart})`)
+        continue
+      }
       const oldText = hunk.removedLines.join('\n')
       const newText = hunk.addedLines.join('\n')
       if (oldText === newText) continue
@@ -218,6 +265,10 @@ export class DiffEngine {
     const positioned: Array<{ edit: CodeEdit; index: number; length: number }> = []
 
     for (const edit of edits) {
+      if (edit.oldText.length === 0) {
+        console.warn('[DiffEngine] CodeEdit oldText is empty, rejecting insertion edit')
+        continue
+      }
       let idx = content.indexOf(edit.oldText)
       if (idx === -1) {
         idx = this.findFuzzy(content, edit.oldText)
@@ -403,7 +454,7 @@ export class DiffEngine {
 
     // 2. 没有 ```diff 块，提取裸 diff（--- 和 +++ 紧跟 @@ 的格式）
     if (blocks.length === 0) {
-      const bareDiffMatch = text.match(/(--- [\w/.]+\s*\n\+\+\+ [\w/.]+\s*\n@@[^@]+@@[\s\S]*?)(?:\n\n|\n$|$)/)
+      const bareDiffMatch = text.match(/(--- [^\n]+\s*\n\+\+\+ [^\n]+\s*\n@@[^@]+@@[\s\S]*?)(?:\n\n|\n$|$)/)
       if (bareDiffMatch) {
         blocks.push(bareDiffMatch[1])
       }

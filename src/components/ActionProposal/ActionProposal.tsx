@@ -128,6 +128,7 @@ function splitDiffLines(lines: DiffLine[]): { before: DiffLine[]; after: DiffLin
 interface Props {
   action: ActionProposalType
   onUpdate: (action: ActionProposalType) => void
+  onCancel?: () => void
 }
 
 const RISK_CONFIG = {
@@ -136,9 +137,10 @@ const RISK_CONFIG = {
   high: { label: 'High', color: '#f87171' },
 }
 
-export default function ActionProposal({ action, onUpdate }: Props) {
+export default function ActionProposal({ action, onUpdate, onCancel }: Props) {
   const [loading, setLoading] = useState(false)
   const [selectedFile, setSelectedFile] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const { projectFolder } = useDraftStore()
 
   const isApplied = action.status === 'applied'
@@ -156,6 +158,7 @@ export default function ActionProposal({ action, onUpdate }: Props) {
   const handleApply = async () => {
     if (!projectFolder?.folderPath) return
     setLoading(true)
+    setError(null)
     try {
       if (isFix) {
         // fix 模式：CodeEdit 精确替换
@@ -165,16 +168,21 @@ export default function ActionProposal({ action, onUpdate }: Props) {
         )
         if (res.success) {
           onUpdate({ ...action, status: 'applied' })
+        } else {
+          setError(`应用失败：${res.errors.join('；') || '未能匹配到可替换代码'}`)
         }
       } else {
         // rename 模式：通过服务端 plan
         const res = await actionApi.apply(projectFolder.folderPath, action.planId)
         if (res.success) {
           onUpdate({ ...action, status: 'applied' })
+        } else {
+          setError(`应用失败：${res.errors.join('；') || '服务端未返回具体错误'}`)
         }
       }
     } catch (err) {
       console.error('[ActionProposal] apply failed:', err)
+      setError(`应用失败：${err instanceof Error ? err.message : '未知错误'}`)
     } finally {
       setLoading(false)
     }
@@ -183,28 +191,31 @@ export default function ActionProposal({ action, onUpdate }: Props) {
   const handleRollback = async () => {
     if (!projectFolder?.folderPath) return
     setLoading(true)
+    setError(null)
     try {
       if (isFix) {
-        // fix 模式：反转 edits 撤销修改
+        // fix 模式：把原始 edits 交给后端，后端统一反转撤销
         const res = await actionApi.rollbackPatches(
           projectFolder.folderPath,
-          action.diffs.map(d => ({
-            filePath: d.filePath,
-            edits: d.edits.map(e => ({ oldText: e.newText, newText: e.oldText })),
-          }))
+          action.diffs.map(d => ({ filePath: d.filePath, edits: d.edits }))
         )
         if (res.success) {
           onUpdate({ ...action, status: 'rolled_back' })
+        } else {
+          setError(`回滚失败：${res.errors.join('；') || '未能匹配到已应用代码'}`)
         }
       } else {
         // rename 模式：通过服务端 plan
         const res = await actionApi.rollback(projectFolder.folderPath, action.planId)
         if (res.success) {
           onUpdate({ ...action, status: 'rolled_back' })
+        } else {
+          setError(`回滚失败：${res.errors.join('；') || '服务端未返回具体错误'}`)
         }
       }
     } catch (err) {
       console.error('[ActionProposal] rollback failed:', err)
+      setError(`回滚失败：${err instanceof Error ? err.message : '未知错误'}`)
     } finally {
       setLoading(false)
     }
@@ -423,11 +434,12 @@ export default function ActionProposal({ action, onUpdate }: Props) {
           </button>
         )}
       </div>
+      {error && <div className={styles.errorMessage}>{error}</div>}
 
       {/* 操作按钮 */}
       {isPending && (
         <div className={styles.actions}>
-          <button className={styles.cancelBtn} disabled={loading}>
+          <button className={styles.cancelBtn} onClick={onCancel} disabled={loading}>
             取消
           </button>
           <button className={styles.applyBtn} onClick={handleApply} disabled={loading}>

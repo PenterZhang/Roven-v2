@@ -14,6 +14,7 @@ import type {
   VideoGenOptions,
 } from './schemas.js'
 import { normalizeContent, normalizeImagePart } from './normalizer.js'
+import { containsUnifiedDiff } from '../runtime/actions/diffDetection.js'
 
 // ─── OpenAI-compatible Chat Schema ─────────────────────────────────
 
@@ -557,7 +558,7 @@ export async function streamProviderChat(
       () => {
         // Stream done
         let action: Record<string, any> | undefined
-        if (projectPath && accumulated.includes('```diff')) {
+        if (projectPath && containsUnifiedDiff(accumulated)) {
           try {
             action = onAction?.(accumulated)
           } catch { /* ignore */ }
@@ -598,7 +599,7 @@ export async function streamProviderChat(
           if (content) accumulated += content
           if (content || thinking || isDone) {
             const payload: Record<string, any> = { content, thinking, done: isDone }
-            if (isDone && projectPath && accumulated.includes('```diff')) {
+            if (isDone && projectPath && containsUnifiedDiff(accumulated)) {
               try {
                 const action = onAction?.(accumulated)
                 if (action) payload.action = action
@@ -626,7 +627,7 @@ export async function streamProviderChat(
         const payload = line.slice(6)
         if (payload === '[DONE]') {
           const donePayload: Record<string, any> = { done: true }
-          if (projectPath && accumulated.includes('```diff')) {
+          if (projectPath && containsUnifiedDiff(accumulated)) {
             try {
               const action = onAction?.(accumulated)
               if (action) donePayload.action = action
@@ -651,7 +652,7 @@ export async function streamProviderChat(
           }
 
           if (json.choices?.[0]?.finish_reason === 'stop' || json.choices?.[0]?.finish_reason === 'length') {
-            if (projectPath && accumulated.includes('```diff')) {
+            if (projectPath && containsUnifiedDiff(accumulated)) {
               try {
                 const action = onAction?.(accumulated)
                 if (action) res.write(`data: ${JSON.stringify({ done: true, action })}\n\n`)

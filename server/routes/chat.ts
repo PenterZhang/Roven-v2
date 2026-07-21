@@ -6,6 +6,7 @@ import { RenameEngine } from '../runtime/actions/renameEngine.js'
 import { ToolExecutor, ContextBuilder, PromptBuilder } from '../runtime/planner/index.js'
 import { detectProjectMetadata } from '../runtime/planner/metadataDetector.js'
 import { DiffEngine } from '../runtime/actions/diffEngine.js'
+import { containsUnifiedDiff } from '../runtime/actions/diffDetection.js'
 import { ReasoningProtocol } from '../runtime/planner/reasoningProtocol.js'
 import { IntentType } from '../runtime/actions/types.js'
 import type { LLMCallFn, StreamingLLMCallFn, LLMMessage } from '../runtime/planner/reasoningProtocol.js'
@@ -172,18 +173,21 @@ interface ChatMessage {
  * 告诉 LLM 它拥有代码修改能力，以及如何请求修改
  */
 function buildActionPrompt(projectPath: string): string {
-  return `你是一个代码修改助手。你可以直接修改用户的代码。
+  return `你是一个代码修改助手。你的输出会被系统读取并转换成可预览的修改卡片。
 
 重要：你已经拥有项目代码的索引数据（如果上方有提供的话）。基于这些数据回答用户问题。
 绝对不要说"我无法看到你的代码"或"请提供文件路径"之类的话——如果索引数据不足以回答，直接说明你已知的信息并给出建议。
 
-当用户要求修改代码（重命名、重构、修改等）时，直接输出修改指令：
+当用户要求非重命名代码修改，且上方已经提供目标文件内容时，直接输出 unified diff。不要只给手工修改建议。
+diff 路径必须使用项目相对路径，例如：
+--- a/src/file.vue
++++ b/src/file.vue
+@@ ...
+diff hunk 必须包含至少一行以 - 开头的删除行和至少一行以 + 开头的新增行；不要只输出上下文行。
+如果需要新增/插入代码，也必须替换包含插入位置的完整目标块：用 - 行给出原目标块，用 + 行给出修改后的完整目标块。禁止输出只有 + 行、没有 - 行的 insertion-only hunk。
 
-\`\`\`roven-action
-{"action":"rename","oldName":"原名","newName":"新名"}
-\`\`\`
-
-系统会自动查找所有引用并执行修改。不需要你自己搜索文件。
+禁止输出内部动作 JSON，例如 {"action":"replace","oldCode":"...","newCode":"..."}。
+禁止输出 roven-action 代码块。普通修复只输出 unified diff。
 
 如果用户描述模糊（如"getTime"可能对应索引中的"time"），基于上下文推断最可能的符号名。`
 }
@@ -199,8 +203,15 @@ async function detectDiffAction(
 ): Promise<Record<string, any> | null> {
   const diffEngine = new DiffEngine(projectPath)
   const patches = await diffEngine.parseUnifiedDiff(fullText)
+
   console.log(`[DiffAction] parsed ${patches.length} patch(es) from LLM output`)
   if (patches.length === 0) return null
+
+  const guard = diffEngine.validatePatches(patches)
+  if (!guard.ok) {
+    console.warn(`[DiffAction] rejected unsafe patch: ${guard.errors.join('; ')}`)
+    return null
+  }
 
   const summary = diffEngine.summarize(patches)
   return {
@@ -219,6 +230,10 @@ async function detectDiffAction(
     status: 'pending',
     summary: `${summary.totalFiles} 个文件，+${summary.totalAdditions} -${summary.totalDeletions}`,
   }
+}
+
+function containsActionCandidate(text: string): boolean {
+  return containsUnifiedDiff(text)
 }
 
 async function streamOllama(
@@ -300,7 +315,7 @@ async function streamOllama(
         if (content || thinking || isDone) {
           const payload: Record<string, any> = { content, thinking, done: isDone }
           // 流结束时检测 unified diff
-          if (isDone && projectPath && accumulated.includes('```diff')) {
+          if (isDone && projectPath && containsActionCandidate(accumulated)) {
             try {
               const action = await detectDiffAction(accumulated, projectPath)
               if (action) payload.action = action
@@ -403,7 +418,7 @@ async function streamOpenAI(
       if (payload === '[DONE]') {
         const donePayload: Record<string, any> = { done: true }
         // 流结束时检测 unified diff
-        if (projectPath && accumulated.includes('```diff')) {
+        if (projectPath && containsActionCandidate(accumulated)) {
           try {
             const action = await detectDiffAction(accumulated, projectPath)
             if (action) donePayload.action = action
@@ -434,7 +449,7 @@ async function streamOpenAI(
             done: finishReason === 'stop',
           }
           // 流结束时检测 unified diff
-          if (finishReason === 'stop' && projectPath && accumulated.includes('```diff')) {
+          if (finishReason === 'stop' && projectPath && containsActionCandidate(accumulated)) {
             try {
               const action = await detectDiffAction(accumulated, projectPath)
               if (action) ssePayload.action = action
@@ -522,6 +537,12 @@ router.post('/', async (req, res) => {
       // 项目感知前置提示
       const projectName = projectPath.split('/').pop() || projectPath
       systemParts.push(`你正在为项目 "${projectName}" 提供技术支持。项目路径：${projectPath}`)
+
+      const editContext = codeRuntime ? await codeRuntime.buildEditContext(lastUserMsg.content) : null
+      if (editContext?.prompt) {
+        process.stdout.write(`[Chat] code runtime edit context: files=${editContext.mentionedFiles.join(', ') || 'none'}, targets=${editContext.targets.length}, chars=${editContext.prompt.length}\n`)
+        systemParts.push(editContext.prompt)
+      }
 
       // ─── Planner 管道：Intent → Tool → Context → Prompt ───
       if (intentClassifier && toolExecutor) {
@@ -717,29 +738,9 @@ router.post('/', async (req, res) => {
 
                 // 流结束，检测 diff action
                 let action: any = undefined
-                if (!reasoningResult.rejected && accumulated.includes('```diff')) {
+                if (!reasoningResult.rejected && containsActionCandidate(accumulated)) {
                   try {
-                    const diffEngine = new DiffEngine(projectPath!)
-                    const patches = await diffEngine.parseUnifiedDiff(accumulated)
-                    if (patches.length > 0) {
-                      const summary = diffEngine.summarize(patches)
-                      action = {
-                        type: 'proposal',
-                        source: 'fix',
-                        planId: `fix-${Date.now()}`,
-                        risk: 'low',
-                        riskReasons: [],
-                        files: patches.map(p => p.filePath),
-                        diffs: patches.map(p => ({
-                          filePath: p.filePath,
-                          before: p.originalContent,
-                          after: p.modifiedContent,
-                          edits: p.edits,
-                        })),
-                        status: 'pending',
-                        summary: `${summary.totalFiles} 个文件，+${summary.totalAdditions} -${summary.totalDeletions}`,
-                      }
-                    }
+                    action = await detectDiffAction(accumulated, projectPath!)
                   } catch (e) {
                     console.error('[ReasoningProtocol] diff parse failed:', e)
                   }
@@ -783,8 +784,10 @@ router.post('/', async (req, res) => {
         }
       }
 
-      // Action Layer 能力提示
-      systemParts.push(buildActionPrompt(projectPath))
+      // Action Layer 能力提示只在 CodeRuntime 已定位到编辑目标时注入。
+      if (editContext && editContext.targets.length > 0) {
+        systemParts.push(buildActionPrompt(projectPath))
+      }
 
       const systemContent = systemParts.join('\n\n')
 

@@ -216,6 +216,7 @@ export default function MessageBubble({ message, isStreaming }: Props) {
             <ActionProposal
               action={message.action}
               onUpdate={(updated) => updateMessageAction(message.id, updated)}
+              onCancel={() => updateMessageAction(message.id, undefined)}
             />
           )}
 
@@ -247,6 +248,7 @@ export default function MessageBubble({ message, isStreaming }: Props) {
             <ActionProposal
               action={message.action}
               onUpdate={(updated) => updateMessageAction(message.id, updated)}
+              onCancel={() => updateMessageAction(message.id, undefined)}
             />
           )}
 

@@ -124,13 +124,13 @@ export class RenameEngine {
 
       const refIsVue = refFile.endsWith('.vue')
       let scriptContent: string
-      let scriptOffset = 0
+      let scriptLineOffset = 0
 
       if (refIsVue) {
         const script = extractScript(refContent)
         if (!script) continue
         scriptContent = script.content
-        scriptOffset = script.contentStart
+        scriptLineOffset = refContent.slice(0, script.contentStart).split('\n').length - 1
       } else {
         scriptContent = refContent
       }
@@ -142,7 +142,8 @@ export class RenameEngine {
       // 按行分组引用
       const refsByLine = new Map<number, Array<{ column: number; context: string }>>()
       for (const ref of refs) {
-        const lineIdx = ref.line - 1
+        const lineIdx = refIsVue ? ref.line - scriptLineOffset - 1 : ref.line - 1
+        if (lineIdx < 0) continue
         if (!refsByLine.has(lineIdx)) refsByLine.set(lineIdx, [])
         refsByLine.get(lineIdx)!.push({ column: ref.column, context: ref.context })
       }

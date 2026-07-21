@@ -12,6 +12,22 @@ const uid = () => `id-${nextId++}-${Date.now()}`
 // 用于取消正在进行的流式请求
 let currentAbortController: AbortController | null = null
 
+function stripActionProposalText(text: string, fallback = '已生成修改建议。'): string {
+  const withoutFencedDiff = text.replace(/```diff\s*\n[\s\S]*?```/g, '').trim()
+  const bareDiffStart = withoutFencedDiff.search(/^---\s+[^\n]+\n\+\+\+\s+[^\n]+\n@@/m)
+  const withoutDiff = bareDiffStart >= 0 ? withoutFencedDiff.slice(0, bareDiffStart).trim() : withoutFencedDiff
+  const cleaned = withoutDiff.replace(/```(?:json|roven-action)?\s*\{[\s\S]*?"action"\s*:\s*"replace"[\s\S]*?\}\s*```/g, '').trim()
+    .replace(/^\s*\{[\s\S]*?"action"\s*:\s*"replace"[\s\S]*?\}\s*$/g, '')
+    .trim()
+  return cleaned || fallback
+}
+
+function containsActionProposalText(text: string): boolean {
+  return /```diff\s*\n[\s\S]*?```/g.test(text)
+    || /^---\s+[^\n]+\n\+\+\+\s+[^\n]+\n@@/m.test(text)
+    || /^\s*\{[\s\S]*?"action"\s*:\s*"replace"[\s\S]*?\}\s*$/g.test(text)
+}
+
 interface ChatState {
   conversations: Conversation[]
   currentId: string | null
@@ -28,7 +44,7 @@ interface ChatState {
   deleteConversation: (id: string) => Promise<void>
   sendMessage: (content: string) => Promise<void>
   stopConversation: () => void
-  updateMessageAction: (messageId: string, action: ActionState) => void
+  updateMessageAction: (messageId: string, action: ActionState | undefined) => void
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
@@ -557,13 +573,40 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
       // 如果 SSE 携带了 action（investigate diff 提案），设置到消息上
       if (sseAction) {
+        const displayContent =
+          sseAction.type === 'proposal' && sseAction.source === 'fix' && typeof finalContent === 'string'
+            ? stripActionProposalText(finalContent)
+            : finalContent
+        finalContent = displayContent
         set((s) => ({
           conversations: s.conversations.map((c) =>
             c.id === currentId
               ? {
                   ...c,
                   messages: c.messages.map((m) =>
-                    m.id === assistantMsg.id ? { ...m, action: sseAction } : m
+                    m.id === assistantMsg.id
+                      ? {
+                          ...m,
+                          content: displayContent,
+                          action: sseAction,
+                        }
+                      : m
+                  ),
+                }
+              : c
+          ),
+        }))
+      } else if (projectPath && containsActionProposalText(finalContent)) {
+        finalContent = stripActionProposalText(finalContent, '生成的修改建议未通过校验，未创建可应用 diff。')
+        set((s) => ({
+          conversations: s.conversations.map((c) =>
+            c.id === currentId
+              ? {
+                  ...c,
+                  messages: c.messages.map((m) =>
+                    m.id === assistantMsg.id
+                      ? { ...m, content: finalContent }
+                      : m
                   ),
                 }
               : c
