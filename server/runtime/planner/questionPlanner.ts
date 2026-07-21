@@ -1,4 +1,11 @@
 import type { Entity, QuestionInfoLayer, QuestionPlan, QuestionSubtask } from './types.js'
+import {
+  buildUnitValueHeuristicExpectations,
+  isKnownSemanticAbbreviation,
+  looksLikeUnitExpression,
+  looksLikeUnitValueMismatchHint,
+  normalizeDomainUnitText,
+} from './domainHeuristics.js'
 
 const JS_KEYWORDS = new Set([
   'true', 'false', 'null', 'undefined', 'return', 'if', 'else', 'for', 'while',
@@ -13,10 +20,6 @@ const NON_DOMAIN_IDENTIFIERS = new Set([
   'range', 'normal',
 ])
 
-const SEMANTIC_ENTITY_NAMES = new Set([
-  'TIR', 'TAR', 'TBR', 'GMI', 'BMI', 'A1C', 'HBA1C',
-])
-
 function compact(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
@@ -25,13 +28,8 @@ function stripStringLiterals(expr: string): string {
   return expr.replace(/(['"`])(?:\\.|(?!\1)[\s\S])*\1/g, '')
 }
 
-function normalizeUnitText(text: string): string {
-  return text.replace(/mg\s*\/?\s*d[lL]/gi, 'mg/dL').replace(/mmol\s*\/\s*l/gi, 'mmol/L')
-}
-
 function classifyIdentifier(baseName: string, raw: string): Entity['type'] {
-  const upper = baseName.toUpperCase()
-  if (SEMANTIC_ENTITY_NAMES.has(upper)) return 'semantic-entity'
+  if (isKnownSemanticAbbreviation(baseName)) return 'semantic-entity'
   if (/^[A-Z]{2,}$/.test(baseName) && raw.includes('.value')) return 'semantic-entity'
   return 'symbol'
 }
@@ -56,7 +54,7 @@ function extractCodeSurface(message: string): string {
 function extractIdentifiers(expressions: string[], message: string): Entity[] {
   const seen = new Set<string>()
   const scored: Array<{ entity: Entity; score: number }> = []
-  const unitExpressions = expressions.filter(expr => /unit|mmol|mg\/?d?l/i.test(expr))
+  const unitExpressions = expressions.filter(expr => looksLikeUnitExpression(expr))
   const valueExpressions = expressions.filter(expr => !unitExpressions.includes(expr))
 
   for (const expr of expressions) {
@@ -89,7 +87,7 @@ function extractIdentifiers(expressions: string[], message: string): Entity[] {
 
 function detectFocus(message: string): QuestionPlan['focus'] {
   const lower = message.toLowerCase()
-  if (/单位/.test(message) && /(mmol|mg\/?d?l|大单位|小数|几百|几十|十几)/i.test(message)) {
+  if (looksLikeUnitValueMismatchHint(message)) {
     return 'unit-value-mismatch'
   }
   if (/从哪来|来源|哪来的|怎么来的/.test(message)) return 'source-unknown'
@@ -111,9 +109,9 @@ function buildCoreQuestion(
   focus: QuestionPlan['focus'],
   templateExpressions: string[],
 ): string {
-  const unitExpr = templateExpressions.find(expr => /unit|mmol|mg\/?d?l/i.test(expr))
+  const unitExpr = templateExpressions.find(expr => looksLikeUnitExpression(expr))
   if (focus === 'unit-value-mismatch') {
-    if (unitExpr) return `为什么单位判断 (${normalizeUnitText(unitExpr)}) 和展示数值的量级不一致？`
+    if (unitExpr) return `为什么单位判断 (${normalizeDomainUnitText(unitExpr)}) 和展示数值的量级不一致？`
     return '为什么单位显示和展示数值的量级不一致？'
   }
 
@@ -155,13 +153,11 @@ function buildInformationLayers(
     layers.push({
       type: 'code-surface',
       title: '代码表层',
-      content: templateExpressions.map(expr => `{{ ${normalizeUnitText(expr)} }}`).join(' | '),
+      content: templateExpressions.map(expr => `{{ ${normalizeDomainUnitText(expr)} }}`).join(' | '),
     })
   }
 
-  const expectation: string[] = []
-  if (/小数|十几/.test(message) && /mmol/i.test(message)) expectation.push('小数/十几量级应对应 mmol/L')
-  if (/(大数|几十|几百|大单位)/.test(message) && /mg/i.test(message)) expectation.push('几十/几百量级应对应 mg/dL')
+  const expectation = buildUnitValueHeuristicExpectations(message)
   if (expectation.length > 0) {
     layers.push({
       type: 'heuristic',
@@ -183,7 +179,7 @@ function buildInformationLayers(
     layers.push({
       type: 'raw-context',
       title: '原始上下文摘录',
-      content: normalizeUnitText(codeSurface),
+      content: normalizeDomainUnitText(codeSurface),
     })
   }
 
@@ -224,7 +220,7 @@ function buildSubtasks(focus: QuestionPlan['focus'], entities: Entity[]): Questi
 
 export class QuestionPlanner {
   static plan(message: string): QuestionPlan {
-    const normalized = normalizeUnitText(message)
+    const normalized = normalizeDomainUnitText(message)
     const templateExpressions = extractTemplateExpressions(normalized)
     const entities = extractIdentifiers(templateExpressions, normalized)
     const focus = detectFocus(normalized)

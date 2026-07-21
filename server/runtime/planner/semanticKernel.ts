@@ -46,15 +46,15 @@ export interface CoreExtraction {
 
 // ─── Relevance keywords for core code extraction ──────────
 
-/** Keywords that indicate a line is CORE to unit/convert bugs */
+/** Keywords that indicate a line is CORE to unit/scale/formatting bugs */
 const CORE_KEYWORDS: Array<[RegExp, string, number]> = [
   [/unit\s*[==!]=|===\s*['"]|unit\s*\?|unit\s*\./, 'unit 判断逻辑', 95],
-  [/\bmmol\/L\b|\bmg\/dL\b/, '单位常量', 95],
-  [/\b18\b/, '18 转换系数', 90],
+  [/\b[A-Za-z]+\/[A-Za-z]+\b|%|单位|量纲|unit/i, '单位/量纲常量', 95],
+  [/(?:\*|\/)\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:\*|\/)/, '数值系数/比例因子', 90],
   [/multipli|divide|convert|format|toFixed|round|ceil|floor/, '转换/格式化操作', 85],
   [/if\s*\(.*unit|unit\s*\?|switch.*unit/, 'unit 条件分支', 88],
   [/\?\s*.*:.*;/, '三元运算符（可能是单位选择）', 80],
-  [/const\s+\w+\s*=\s*\(?\s*\w+\s*\*\s*\d+|\*\s*18\b/, '乘以系数的赋值', 85],
+  [/const\s+\w+\s*=\s*\(?\s*\w+\s*\*\s*\d+(?:\.\d+)?|\*\s*\d+(?:\.\d+)?\b/, '乘以系数的赋值', 85],
   [/const\s+\w+\s*=\s*\(\s*\(\s*\w+\s*\?\?\s*0\s*\)\s*\*\s*\w+/, '空值合并+乘法（核心计算）', 90],
   [/return\s+.*toFixed|return\s+.*\*\s*\w+|return\s+\w+\s*\?/, '返回转换结果', 75],
   [/console\.log|debugger/, '调试代码（可能残留）', 30],

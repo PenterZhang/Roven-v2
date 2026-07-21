@@ -35,6 +35,9 @@ Current answerable:
 - Frontend evidence can answer that the issue is not an unknown conversion path: `report.tir.*_value` flows through `convertBs` before `bloodSugarRanges`.
 - The current smallest decision point is whether the `report.tir.*_value` input-unit contract matches the `convertBs` input assumption.
 
+Most suspicious boundary:
+- Based on known frontend evidence, the next highest-value boundary to verify is the backend/API input contract for `report.tir.*_value`; this is not a final root cause.
+
 Minimum evidence:
 - Frontend conversion behavior is known.
 - Data flow into `bloodSugarRanges` is known.
@@ -137,6 +140,21 @@ Follow-up refinement on 2026-07-21:
 - `ReasoningProtocol` instructs the model to copy Answer seed / canonicalText rather than reinterpret evidence.
 - This moves the LLM role from evidence interpreter toward evidence presenter.
 
+### P1-5: Directional Diagnosis for AtA
+
+Implemented on 2026-07-21:
+
+- Minimal evidence output now includes `当前最可疑边界`.
+- This section is not a root-cause selection. It is a directional diagnosis: the boundary that should be checked first given the current minimal proof set.
+- Closure-open answers now use:
+  - 当前能回答
+  - 当前最可疑边界
+  - 最小依据
+  - 最小缺失证据
+  - 下一问
+- Goal: make Roven useful as an engineering locator, not only as a missing-evidence reporter.
+- For the `report-jingjie` case, the expected directional diagnosis is that the next highest-value boundary is the backend/API contract for the incoming `report.tir.*_value` values, while still avoiding a claim that the backend is definitively wrong.
+
 ### P0-P2 Implementation Pass
 
 Implemented on 2026-07-20:
@@ -147,20 +165,22 @@ Implemented on 2026-07-20:
 - P1-1: ContextBuilder now accepts `VariableKnowledge` directly and logs `variables=N`, so investigate logs reflect the actual reasoning context.
 - P1-2: User expectation rules are now rendered as heuristic expectations, not facts.
 - P1-3: EvidenceFormatter now emits compact `CAUSAL PATH FRONTIER`, uses the minimal-evidence answer protocol, and owns canonical symbol rendering through `CANONICAL SYMBOL RENDERING`.
-- P2-1: Prompt rendering now caps gap rendering, avoids oversized node snippets, and full prompt logging is gated behind `ROVEN_DEBUG_PROMPT=1`.
+- P1-4: Generic prompts and evidence formatting no longer hardcode the `report-jingjie` unit-conversion case; domain vocabulary is isolated in `domainHeuristics.ts` as weak routing hints.
+- P2-1: ReasoningProtocol now defaults to a compact prompt path built around `MINIMAL EVIDENCE PROTOCOL`. Full evidence context is available with `ROVEN_FULL_REASONING_PROMPT=1`; full debug logging remains gated behind `ROVEN_DEBUG_PROMPT=1`.
+- P2-3: Prompt hard-compact pass reduced the system prompt to short hard rules, removed redundant compact sections, and caps investigate generation with Ollama `num_predict=2048`.
 - P2-2: Field paths in gap/question sections are wrapped as code literals, e.g. `report.tir.*_value`.
 
 ## Current Known Issues
 
 ### P1-4: Domain-Specific Prompt Leakage
 
-Status: identified, intentionally deferred until the current `report-jingjie` output issue is stable.
+Status: implemented first pass on 2026-07-21.
 
 Observed issue:
 
 Some `report-jingjie` / blood-sugar specific examples and heuristics were added directly into generic planner/evidence prompts while stabilizing the unit-mismatch case.
 
-Examples currently present in generic code paths include:
+Original examples found in generic code paths included:
 
 ```text
 convertBs
@@ -185,16 +205,24 @@ Runtime / planner flow: acceptable
 Problem boundary: domain-specific heuristics and generic evidence protocol are mixed together
 ```
 
-Deferred cleanup direction:
+Implemented cleanup:
 
-- Keep generic prompts as abstract principles only:
+- Generic prompts now use abstract principles only:
   - behavior known does not imply business correctness;
   - type/number does not imply contract;
   - heuristic expectation is not code evidence;
   - UI display text cannot prove data-layer truth.
-- Move `report.tir.*_value`, `TIR`, `mg/dL`, `mmol/L`, `18`, and similar rules into a domain heuristic layer or fixture-specific detector.
-- Make `TypedBoundaryFact.canonicalText` generic-template driven rather than blood-sugar-case driven.
-- Domain heuristics may assist extraction, but should not leak into `ReasoningProtocol` global system prompt.
+- `ReasoningProtocol` no longer mentions `convertBs` or a hardcoded conversion coefficient in its global AtA system prompt.
+- `EvidenceFormatter` no longer has a `report.tir.*_value` special case; it now groups sibling metric fields generically, e.g. multiple fields under the same object ending in `_value` become `prefix.*_value`.
+- `EvidenceFormatter` no longer hardcodes `unit == 1`, `18`, or `convertBs` in typed facts. Transform behavior facts are generated from extracted core code snippets.
+- `SemanticKernel` no longer gives a special score to `18`; it scores generic numeric coefficients / ratio factors.
+- Domain-specific vocabulary such as `TIR`, `mg/dL`, and `mmol/L` now lives in `server/runtime/planner/domainHeuristics.ts` as weak routing hints, not as closure evidence.
+- Follow-up adjustment: the DERIVED answer seed now composes the current field target and transform label from evidence objects, so the first answer paragraph stays directional without reintroducing case-specific prompt text.
+
+Remaining boundary:
+
+- `domainHeuristics.ts` still contains blood-glucose vocabulary because the current case needs it for question classification and semantic-entity typing.
+- Those heuristics must remain non-authoritative: they may guide retrieval/extraction, but must not close semantic, contract, or causal layers.
 
 ### P0-1: Semantic Entity vs Code Symbol
 
@@ -396,7 +424,7 @@ Current implementation:
 
 ### P2-1: Token Budget
 
-Status: implemented first pass.
+Status: compact prompt path implemented first pass.
 
 Current prompt can reach about 16k estimated tokens:
 
@@ -421,6 +449,17 @@ Current implementation:
 - Node snippets render only when they fit the node token budget.
 - Full prompt logging requires `ROVEN_DEBUG_PROMPT=1`.
 - Causal frontier and typed facts are now the compact primary reasoning substrate.
+- `FormattedContext` now returns both `text` (full context) and `compactText`.
+- `ReasoningProtocol` defaults to `compactText`, which now includes:
+  - question plan / goal;
+  - minimal evidence protocol;
+  - compact closure status.
+- Full context can be restored for debugging or comparison with `ROVEN_FULL_REASONING_PROMPT=1`.
+- Logs now report both compact and full estimated token counts.
+- In compact mode, extra `OPEN QUESTIONS FOR RETRIEVAL` / closed-gap sections are not appended.
+- In compact mode, `TYPED BOUNDARY FACTS`, detailed `QUESTION REDUCTION`, and `ANSWER FORMAT WHEN OPEN` are omitted because `MINIMAL EVIDENCE PROTOCOL` already carries answer seed, minimum evidence, missing evidence, and next question.
+- The streaming Ollama investigate call now passes `options.num_predict=2048` via `maxTokens`. A lower 768-token cap was rejected because thinking models can spend the whole budget before emitting final content.
+- The global single-shot system prompt was reduced from about 1153 estimated tokens to about 364 estimated tokens.
 
 ### P2-2: Reference Formatting Drift
 

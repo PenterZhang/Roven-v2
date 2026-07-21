@@ -199,7 +199,7 @@ export class EvidenceValidator {
    * 验证根因解释的一致性：
    * LLM 说的根因必须能解释 symptom 全部现象。
    *
-   * 例如：如果 LLM 说"convertBs bug"，那么：
+   * 例如：如果 LLM 说"某转换函数 bug"，那么：
    * - 必须能解释为什么数值异常
    * - 必须能解释为什么 UI 显示异常单位
    * - 不能只解释一半现象

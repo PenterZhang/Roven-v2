@@ -65,14 +65,19 @@ async function streamOllamaWithCallback(
   model: string,
   host: string,
   onToken: (token: string, type?: 'content' | 'thinking') => void,
-  signal?: AbortSignal,
+  options?: { signal?: AbortSignal; temperature?: number; maxTokens?: number },
 ): Promise<void> {
   console.log(`[streamOllamaWithCallback] model=${model}, host=${host}`)
+  const ollamaOptions: Record<string, unknown> = {}
+  if (typeof options?.temperature === 'number') ollamaOptions.temperature = options.temperature
+  if (typeof options?.maxTokens === 'number') ollamaOptions.num_predict = options.maxTokens
+  const body: Record<string, unknown> = { model, messages, stream: true }
+  if (Object.keys(ollamaOptions).length > 0) body.options = ollamaOptions
   const response = await fetch(`${host}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, messages, stream: true }),
-    signal,
+    body: JSON.stringify(body),
+    signal: options?.signal,
   })
 
   if (!response.ok) throw new Error(`Ollama 返回 ${response.status}`)
@@ -126,6 +131,9 @@ async function streamOllamaWithCallback(
   }
 
   console.log(`[streamOllamaWithCallback] done, ${contentChunks} content chunks`)
+  if (contentChunks === 0 && (evalCount ?? 0) > 0) {
+    console.warn('[streamOllamaWithCallback] warning: model generated tokens but no content chunks; output may have been truncated during thinking')
+  }
   console.log(`[streamOllamaWithCallback] token usage: prompt=${promptEvalCount ?? 'unavailable'}, generated=${evalCount ?? 'unavailable'}, total=${promptEvalCount !== undefined && evalCount !== undefined ? promptEvalCount + evalCount : 'unavailable'}`)
   if (promptEvalDuration !== undefined || evalDuration !== undefined) {
     console.log(`[streamOllamaWithCallback] timing: prompt=${promptEvalDuration !== undefined ? `${(promptEvalDuration / 1e9).toFixed(2)}s` : 'unavailable'}, generation=${evalDuration !== undefined ? `${(evalDuration / 1e9).toFixed(2)}s` : 'unavailable'}`)
@@ -648,7 +656,7 @@ router.post('/', async (req, res) => {
                 // 构建流式 LLM 调用函数（callback 模式）
                 const host = ollamaHost || DEFAULT_OLLAMA_HOST
                 const streamingCall: StreamingLLMCallFn = async (messages, onToken, options) => {
-                  await streamOllamaWithCallback(messages, model, host, onToken, options?.signal)
+                  await streamOllamaWithCallback(messages, model, host, onToken, options)
                 }
 
                 // 构建非流式 LLM 调用函数（fallback）

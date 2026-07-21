@@ -69,28 +69,15 @@ const REASONING_PROMPT = `基于下方代码事实，定位问题根因并给出
 直接给结论，格式随意。如果可以修复，用 diff 格式。`
 
 /** Streaming investigate prompt: consume anchored question + layered evidence. */
-const SINGLE_SHOT_PROMPT = `你是 Roven 的 AtA 调试助手。AtA 的核心不是完整审计，而是：用最少必要证据回答当前最正确的答案；如果还不能回答，只问最能减少不确定性的那个问题。
-
-回答必须用中文，且遵守：
-1. 先读取 QUESTION PLAN 的 CORE QUESTION，再读取 MINIMAL EVIDENCE PROTOCOL 的 Required proof set 和 Answer seed；TYPED BOUNDARY FACTS / KNOWLEDGE CLOSURE STATE / QUESTION REDUCTION 只作为边界校验
-2. 如果 structural / behavior / semantic / contract / causal 任一关键层为 OPEN，只能输出“当前能回答 + 最小依据 + 最小缺失证据 + 下一问”，不要输出确定根因或修复 diff
-3. TYPED BOUNDARY FACTS 中的 KNOWN 事实不能再被描述为未知；UNKNOWN 事实不能被补造成已知
-4. 已知单位控制值的编码含义，不等于已知后端数值字段的物理单位；number 类型也不等于单位契约
-5. 启发式期望只能作为待验证假设，不能当作代码事实或接口契约
-6. 证据置信等级：D*（confirmed）可作代码事实；S*（strong-inference）辅助；I*（weak-inference）禁止作根因证据
-7. 每个关键判断必须引用 D* 证据编号，S*/I* 只能辅助理解
-8. 不要把 UI 展示文本反推成 Data 层真实取值
-9. 不要用数值阈值猜单位作为修复，除非代码或接口契约明确定义了该规则
-10. 只有五层 closure 均 CLOSED，才给确定根因和修复 diff
-11. Evidence layer owns symbol rendering：所有字段名、函数名、变量名、路径模式和代码字面量必须从 Answer seed / canonicalText / 反引号内容复制；不要自己重写、归一化、翻译或补全标识符
-12. 区分“代码行为已知”和“业务正确性已证明”：确认 \`convertBs\` 的执行行为，不等于证明 \`convertBs\` 系数符合业务契约
-13. 不要枚举完整可能性树；只保留会改变当前答案的最小缺失证据
-
-如果 closure 未闭合，必须严格按以下结构回答：
-1. 当前能回答：优先复用 MINIMAL EVIDENCE PROTOCOL 的“当前能回答” Answer seed，最多压缩措辞，不要改写标识符
-2. 最小依据：复制 MINIMAL EVIDENCE PROTOCOL 的“最小依据”，必须同时包含 Known support 和 Blocking unknown
-3. 最小缺失证据：复制 MINIMAL EVIDENCE PROTOCOL 的“最小缺失证据”，只写 1 条
-4. 下一问：复制 MINIMAL EVIDENCE PROTOCOL 或 QUESTION REDUCTION 的下一问，保留其中所有反引号字段名`
+const SINGLE_SHOT_PROMPT = `中文回答。只基于给定证据，不补造。
+规则：
+1. 优先使用 MINIMAL EVIDENCE PROTOCOL；复制或轻微压缩其中的 Answer seed、最小依据、最小缺失证据、下一问。
+2. 任一 closure 为 OPEN 时，只输出五段：当前能回答、当前最可疑边界、最小依据、最小缺失证据、下一问；不输出确定根因或 diff。
+3. KNOWN 不能写成未知；UNKNOWN 不能补成已知。类型、number、UI 文案、启发式都不能证明外部契约。
+4. D* / T* 可作事实；S* / I* 仅辅助。关键判断必须引用证据编号。
+5. 已知代码行为不等于业务正确；已确认行为不要再作为同级可疑候选。
+6. 代码标识符、字段路径、函数名必须复制反引号文本，不改写。
+7. 不枚举完整可能性树，只保留当前最小缺失证据。`
 
 // ─── Protocol 实现 ─────────────────────────────────────
 
@@ -155,7 +142,7 @@ export class ReasoningProtocol {
     console.log('[ReasoningProtocol] Starting streaming protocol (single LLM call)')
 
     // ─── 构建问题锚点 + 信息分层 prompt ────────
-    const { text: basePrompt, gaps, goal } = this.buildSingleShotPrompt(
+    const { text: basePrompt, fullText: fullBasePrompt, gaps, goal, isCompact } = this.buildSingleShotPrompt(
       context, metadata, userMessage, templateEntities, symbolEntries, questionPlan,
     )
 
@@ -170,8 +157,8 @@ export class ReasoningProtocol {
 
     // 组装最终 user prompt
     const parts: string[] = [basePrompt]
-    if (closedSection) parts.push(closedSection)
-    if (openSection) parts.push(openSection)
+    if (!isCompact && closedSection) parts.push(closedSection)
+    if (!isCompact && openSection) parts.push(openSection)
     const userPrompt = parts.join('\n')
 
     const finalMessages: LLMMessage[] = [
@@ -186,6 +173,11 @@ export class ReasoningProtocol {
       console.log('[ReasoningProtocol] ===== FINAL LOCAL MODEL MESSAGES START =====')
       console.log(JSON.stringify(finalMessages, null, 2))
       console.log('[ReasoningProtocol] ===== FINAL LOCAL MODEL MESSAGES END =====')
+      if (fullBasePrompt && fullBasePrompt !== basePrompt) {
+        console.log('[ReasoningProtocol] ===== FULL EVIDENCE CONTEXT START =====')
+        console.log(fullBasePrompt)
+        console.log('[ReasoningProtocol] ===== FULL EVIDENCE CONTEXT END =====')
+      }
     }
 
     // ─── 流式 LLM 调用 ───────────────────────────────
@@ -205,7 +197,7 @@ export class ReasoningProtocol {
             onChunk({ content: token })
           }
         },
-        { temperature: 0.1, signal: abortController.signal },
+        { temperature: 0.1, maxTokens: 2048, signal: abortController.signal },
       )
     } catch (err: any) {
       if (err.name === 'AbortError') {
@@ -342,7 +334,7 @@ export class ReasoningProtocol {
     templateEntities?: string[],
     symbolEntries?: SymbolEntry[],
     questionPlan?: QuestionPlan,
-  ): { text: string; gaps: import('./types.js').EvidenceGap[]; goal: string } {
+  ): { text: string; fullText?: string; gaps: import('./types.js').EvidenceGap[]; goal: string; isCompact: boolean } {
     const parts: string[] = []
     let gaps: import('./types.js').EvidenceGap[] = []
     let goal = ''
@@ -362,14 +354,16 @@ export class ReasoningProtocol {
         1500,
         questionPlan,
       )
-      parts.push(formatted.text)
+      const useFullPrompt = process.env.ROVEN_FULL_REASONING_PROMPT === '1'
+      parts.push(useFullPrompt ? formatted.text : formatted.compactText)
       gaps = formatted.gaps
       goal = formatted.goal
-      console.log(`[ReasoningProtocol] context: ${formatted.evidenceBlocks.length} variables, ${formatted.symbolMap.length} symbols, ${formatted.gaps.length} gaps, ${formatted.totalTokens} tokens`)
+      console.log(`[ReasoningProtocol] context: ${formatted.evidenceBlocks.length} variables, ${formatted.symbolMap.length} symbols, ${formatted.gaps.length} gaps, ${formatted.compactTokens} compact tokens, ${formatted.totalTokens} full tokens`)
       console.log(`[ReasoningProtocol] goal: ${formatted.goal}`)
+      return { text: parts.join('\n'), fullText: formatted.text, gaps, goal, isCompact: !useFullPrompt }
     }
 
-    return { text: parts.join('\n'), gaps, goal }
+    return { text: parts.join('\n'), gaps, goal, isCompact: false }
   }
 
   /**

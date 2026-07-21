@@ -450,7 +450,7 @@ export interface CausalBoundary {
 
 /** 收敛引擎产出的单个竞争因果候选 */
 export interface ConvergenceCandidate {
-  /** 候选标识（简短描述，如 "convertBs bug"） */
+  /** 候选标识（简短描述，如 "某转换函数 bug"） */
   id: string
   /** 根因描述 */
   hypothesis: string
