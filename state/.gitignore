@@ -2,3 +2,6 @@
 *
 !.gitignore
 !*.md
+!archive/
+!archive/**/
+!archive/**/*.md

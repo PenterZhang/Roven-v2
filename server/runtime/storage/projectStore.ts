@@ -121,16 +121,6 @@ export class ProjectStore {
     }
   }
 
-  /** 清空所有数据（保留表结构），用于重新索引 */
-  clearAll(): void {
-    this.db.exec('DELETE FROM assignments')
-    this.db.exec('DELETE FROM symbol_references')
-    this.db.exec('DELETE FROM call_edges')
-    this.db.exec('DELETE FROM dependencies')
-    this.db.exec('DELETE FROM symbols')
-    this.db.exec('DELETE FROM files')
-  }
-
   // ─── File 操作 ─────────────────────────────────────
 
   addFile(filePath: string, hash?: string): number {
@@ -272,7 +262,36 @@ export class ProjectStore {
   // ─── 清理 ────────────────────────────────────────────
 
   clearAll(): void {
-    this.db.exec('DELETE FROM files; DELETE FROM call_edges; DELETE FROM dependencies')
+    this.db.exec(`
+      DELETE FROM assignments;
+      DELETE FROM symbol_references;
+      DELETE FROM call_edges;
+      DELETE FROM dependencies;
+      DELETE FROM symbols;
+      DELETE FROM files;
+    `)
+  }
+
+  getStats(): {
+    files: number
+    symbols: number
+    references: number
+    callEdges: number
+    dependencies: number
+    assignments: number
+  } {
+    const count = (table: string) => {
+      const row = this.db.prepare(`SELECT COUNT(*) as c FROM ${table}`).get() as { c: number }
+      return row.c
+    }
+    return {
+      files: count('files'),
+      symbols: count('symbols'),
+      references: count('symbol_references'),
+      callEdges: count('call_edges'),
+      dependencies: count('dependencies'),
+      assignments: count('assignments'),
+    }
   }
 
   close(): void {

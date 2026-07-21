@@ -47,19 +47,19 @@ interface Runtime {
 
 **高级方法**：
 - `lookup(entity)` — findSymbol → getSymbolCard → usageResolver → bodyPreview → representativeUsages
-- `traceVariable(entity)` — 构建 VariableKnowledge：origin + primaryAssignment + reads + Data/Semantic 双链路
+- `traceVariable(entity)` — 构建 VariableKnowledge：definition / origin / primaryAssignment / primaryReads / gaps
 
-### VariableKnowledge 双链路
+### VariableKnowledge 事实层
 
-`traceVariable()` 输出的 VariableKnowledge 同时服务两条链：
+`traceVariable()` 输出代码事实，不负责解释用户问题。Investigate 的问题拆解由 Planner 层的 `QuestionPlanner` 完成。
 
-| 链路 | 内容 | 用途 |
+| 信息 | 内容 | 用途 |
 |------|------|------|
-| Data Flow Chain | definition / source / assignment / transform | 证明变量真实执行路径 |
-| Semantic Flow Chain | symptom / display / consumer | 对齐 UI、用户感知和症状 |
-| Feedback / Gaps | missing-data-source / missing-transform / missing-semantic | 指导下一轮检索补证据 |
+| Code Facts | definition / source / assignment / transform | 证明变量真实执行路径 |
+| Observed Context | display / consumer / symptom | 对齐 UI、用户感知和症状 |
+| Gaps | missing-data-source / missing-transform / missing-semantic | 指导下一轮检索补证据 |
 
-Planner 不再把 Runtime facts 平铺给模型，而是通过 Evidence Compiler 编译成上下文，要求 LLM 只做链路对齐和结论生成。
+Planner 先固定核心问题和信息层，再把 Runtime facts 编译成上下文，要求 LLM 围绕核心问题做代码层判断。
 
 **存储**：per-project SQLite（`~/.roven/projects/<hash>/symbol.db`）
 

@@ -126,7 +126,7 @@ ToolExecutor 根据意图和实体类型选择工具：
 
 ```
 intent=lookup     → CodeRuntime.lookup()    → 失败 → rg 搜索
-intent=investigate → CodeRuntime.traceVariable() → 失败 → lookup → rg
+intent=investigate → QuestionPlanner → CodeRuntime.traceVariable() → 失败 → lookup → rg
 intent=git        → GitRuntime.search()
 ```
 
@@ -150,6 +150,8 @@ interface Context {
 PromptBuilder 将 Context 转为 Markdown，注入 system prompt。
 
 **核心原则**：Runtime 可以无限丰富，但 Prompt 必须保持极简。本地模型的瓶颈是 Prefill（读 Prompt），不是 Generate（生成回答）。
+
+**Investigate 锚点**：长问题先被拆成 `coreQuestion + informationLayers + entities`，后续证据和回答必须围绕核心问题。
 
 **Token Budget**：按 intent 分配预算（lookup: 300 / investigate: 3000），超预算时按优先级裁剪。
 

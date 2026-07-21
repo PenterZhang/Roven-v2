@@ -47,30 +47,32 @@ data: {"choices":[{"delta":{"content":" world"}}]}
 data: [DONE]
 ```
 
-## Investigate 双链路
+## Investigate 问题锚定
 
-Investigate 不再依赖严格四段式输出或 JSON mode，而是由 Runtime 先构造双链路证据，再交给 Evidence Compiler 压缩成上下文。
-
-```
-Data Flow Chain      # 代码/变量真实执行路径
-  ↓
-Semantic Flow Chain  # UI / 用户感知 / 症状
-  ↓
-Evidence Compiler    # 合并成 prompt context
-  ↓
-LLM                  # 只做链路对齐和结论
-  ↓
-Feedback / Gaps      # 缺什么证据
-```
-
-### Anti-hallucination 规则
+Investigate 先由 `QuestionPlanner` 拆解用户长问题，固定核心问题、信息层和实体优先级，再让 Runtime 收集代码事实。
 
 ```
-1. 关键判断必须引用 D* 或 S* 证据编号
-2. 不得把 UI 展示文本反推成数据真实取值
-3. 不得把用户症状当成代码事实
-4. 任一链路断开时输出 G* 缺口，不生成 diff
-5. 只有 Data Flow 与 Semantic Flow 闭环时才给确定根因和修复
+User Message         # 长文本、代码片段、症状描述
+  ↓
+Question Planner     # 核心问题 + 信息分层 + 实体排序
+  ↓
+Runtime Facts        # definition / source / assignment / transform / display
+  ↓
+Evidence Context     # 只组织事实和缺口，不预设根因
+  ↓
+LLM                  # 围绕核心问题做代码层判断
+  ↓
+Verifier / Gaps      # 缺信息时阻断 diff
+```
+
+### Anti-drift 规则
+
+```
+1. 先回答 QUESTION PLAN 的 CORE QUESTION
+2. 用户期望规则只能作为待验证信息，不能当作代码事实
+3. 先检查代码层：单位选择、值来源、转换函数、展示绑定
+4. 关键判断必须引用 D* 或 S* 证据编号
+5. 缺少代码事实、展示绑定、数据来源或转换实现时输出 G*，不生成 diff
 ```
 
 ## Action Prompt

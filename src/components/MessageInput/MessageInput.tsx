@@ -1,7 +1,7 @@
 import { useState, useRef, useCallback, useEffect, type KeyboardEvent, type ChangeEvent } from 'react'
 import { Send, Plus, FileText, Image, FileCode, X, ChevronDown, Check, HardDrive, Cpu, FolderOpen, Cloud } from 'lucide-react'
 import { useChatStore } from '@/stores/chatStore'
-import { useDraftStore, type AttachedFile } from '@/stores/draftStore'
+import { useDraftStore, type AttachedFile, type GenQuality, type GenAspectRatio, type GenDuration, type GenFrameRate } from '@/stores/draftStore'
 import { useModelStore } from '@/stores/modelStore'
 import { runtimeApi } from '@/utils/api'
 import { readFileAsDataURL, isImageFile } from '@/utils/media'
@@ -15,6 +15,46 @@ const ACCEPT_TYPES = [
   '.sh', '.bash', '.zsh', '.sql', '.graphql',
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg',
 ].join(',')
+
+// 生成设置选项
+const QUALITY_OPTIONS: { label: string; value: GenQuality }[] = [
+  { label: '1080P', value: '1080p' },
+  { label: '2K', value: '2k' },
+  { label: '4K', value: '4k' },
+]
+
+const ASPECT_RATIO_OPTIONS: { label: string; value: GenAspectRatio }[] = [
+  { label: '1:1', value: '1:1' },
+  { label: '3:4', value: '3:4' },
+  { label: '4:3', value: '4:3' },
+  { label: '16:9', value: '16:9' },
+  { label: '9:16', value: '9:16' },
+  { label: '2:3', value: '2:3' },
+  { label: '3:2', value: '3:2' },
+  { label: '21:9', value: '21:9' },
+]
+
+// 视频模型只支持 1:1、4:3、3:4、9:16、16:9
+const VIDEO_ASPECT_RATIO_OPTIONS: { label: string; value: GenAspectRatio }[] = [
+  { label: '1:1', value: '1:1' },
+  { label: '4:3', value: '4:3' },
+  { label: '3:4', value: '3:4' },
+  { label: '16:9', value: '16:9' },
+  { label: '9:16', value: '9:16' },
+]
+
+const DURATION_OPTIONS: { label: string; value: GenDuration }[] = [
+  { label: '5s', value: 5 },
+  { label: '10s', value: 10 },
+  { label: '15s', value: 15 },
+  { label: '20s', value: 20 },
+]
+
+const FRAME_RATE_OPTIONS: { label: string; value: GenFrameRate }[] = [
+  { label: '24fps', value: 24 },
+  { label: '30fps', value: 30 },
+  { label: '60fps', value: 60 },
+]
 
 function formatFileSize(bytes: number): string {
   if (bytes === 0) return '0 B'
@@ -40,7 +80,12 @@ export default function MessageInput() {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
   const addMenuRef = useRef<HTMLDivElement>(null)
+  const addMenuCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const modelPickerRef = useRef<HTMLDivElement>(null)
+
+  // 生成设置（来自 draftStore，chatStore 发送时会读取）
+  const genSettings = useDraftStore((s) => s.genSettings)
+  const setGenSettings = useDraftStore((s) => s.setGenSettings)
 
   const sendMessage = useChatStore((s) => s.sendMessage)
   const stopConversation = useChatStore((s) => s.stopConversation)
@@ -86,11 +131,33 @@ export default function MessageInput() {
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
-      if (addMenuRef.current && !addMenuRef.current.contains(e.target as Node)) setShowAddMenu(false)
+      if (addMenuRef.current && !addMenuRef.current.contains(e.target as Node)) {
+        if (addMenuCloseTimerRef.current) clearTimeout(addMenuCloseTimerRef.current)
+        setShowAddMenu(false)
+      }
       if (modelPickerRef.current && !modelPickerRef.current.contains(e.target as Node)) setShowModelPicker(false)
     }
     document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
+    return () => {
+      document.removeEventListener('mousedown', handler)
+      if (addMenuCloseTimerRef.current) clearTimeout(addMenuCloseTimerRef.current)
+    }
+  }, [])
+
+  const openAddMenu = useCallback(() => {
+    if (addMenuCloseTimerRef.current) {
+      clearTimeout(addMenuCloseTimerRef.current)
+      addMenuCloseTimerRef.current = null
+    }
+    setShowAddMenu(true)
+  }, [])
+
+  const scheduleCloseAddMenu = useCallback(() => {
+    if (addMenuCloseTimerRef.current) clearTimeout(addMenuCloseTimerRef.current)
+    addMenuCloseTimerRef.current = setTimeout(() => {
+      setShowAddMenu(false)
+      addMenuCloseTimerRef.current = null
+    }, 120)
   }, [])
 
   const adjustHeight = useCallback(() => {
@@ -234,6 +301,31 @@ export default function MessageInput() {
     ? (activeOnlineEntry!.label || activeOnlineEntry!.modelName)
     : (localModel || '选择模型')
 
+  // 根据模型名称判断类型：包含 image 的是图片模型，包含 video 的是视频模型
+  const currentModelName = (isOnline ? activeOnlineEntry?.modelName : localModel || '').toLowerCase()
+  const isImageModel = /image|图片/.test(currentModelName)
+  const isVideoModel = /video|视频/.test(currentModelName)
+
+  const handleQualityChange = (quality: GenQuality) => {
+    const prev = useDraftStore.getState().genSettings
+    setGenSettings({ ...prev, quality })
+  }
+
+  const handleAspectRatioChange = (aspectRatio: GenAspectRatio) => {
+    const prev = useDraftStore.getState().genSettings
+    setGenSettings({ ...prev, aspectRatio })
+  }
+
+  const handleDurationChange = (duration: GenDuration) => {
+    const prev = useDraftStore.getState().genSettings
+    setGenSettings({ ...prev, duration })
+  }
+
+  const handleFrameRateChange = (frameRate: GenFrameRate) => {
+    const prev = useDraftStore.getState().genSettings
+    setGenSettings({ ...prev, frameRate })
+  }
+
   return (
     <div className={styles.wrapper}>
       {/* 附件栏：项目文件夹（常驻）+ 普通文件 */}
@@ -266,30 +358,100 @@ export default function MessageInput() {
         </div>
       )}
 
-      {/* 添加按钮 — 输入框上方 */}
+      {/* 添加按钮 + 生成设置 — 输入框上方 */}
       <div className={styles.addWrapper} ref={addMenuRef}>
-        <button className={styles.addBtn} onClick={() => setShowAddMenu(v => !v)}>
-          <Plus size={16} />
-          <span>添加文件</span>
-        </button>
-        {showAddMenu && (
-          <div className={styles.addMenu}>
-            <button className={styles.addMenuItem} onClick={() => fileInputRef.current?.click()}>
-              <FileText size={16} />
-              <div>
-                <span>选择文件</span>
-                <span className={styles.menuHint}>文档、代码、图片等</span>
+        <div
+          className={styles.addMenuTrigger}
+          onMouseEnter={openAddMenu}
+          onMouseLeave={scheduleCloseAddMenu}
+        >
+          <button className={styles.addBtn} onClick={openAddMenu}>
+            <Plus size={16} />
+            <span>添加</span>
+          </button>
+          {showAddMenu && (
+            <div className={styles.addMenu}>
+              <button className={styles.addMenuItem} onClick={() => fileInputRef.current?.click()}>
+                <FileText size={16} />
+                <div>
+                  <span>添加图片/文件</span>
+                  <span className={styles.menuHint}>文档、代码、图片等</span>
+                </div>
+              </button>
+              <button className={styles.addMenuItem} onClick={handleFolderSelect}>
+                <FolderOpen size={16} />
+                <div>
+                  <span>添加项目</span>
+                  <span className={styles.menuHint}>整个项目目录</span>
+                </div>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* 生成设置（仅图片/视频模型显示） */}
+        {(isImageModel || isVideoModel) && (
+          <div className={styles.genSettings}>
+            {/* 清晰度（图片和视频都有） */}
+            <div className={styles.genGroup}>
+              {QUALITY_OPTIONS.map(opt => (
+                <button
+                  key={opt.value}
+                  className={`${styles.genBtn} ${genSettings.quality === opt.value ? styles.genBtnActive : ''}`}
+                  onClick={() => handleQualityChange(opt.value)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {/* 宽高比（图片+视频） */}
+            {(isVideoModel || isImageModel) && (
+              <div className={styles.genGroup}>
+                {(isVideoModel ? VIDEO_ASPECT_RATIO_OPTIONS : ASPECT_RATIO_OPTIONS).map(opt => (
+                  <button
+                    key={opt.value}
+                    className={`${styles.genBtn} ${genSettings.aspectRatio === opt.value ? styles.genBtnActive : ''}`}
+                    onClick={() => handleAspectRatioChange(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
-            </button>
-            <button className={styles.addMenuItem} onClick={handleFolderSelect}>
-              <FolderOpen size={16} />
-              <div>
-                <span>选择文件夹</span>
-                <span className={styles.menuHint}>整个项目目录</span>
+            )}
+
+            {/* 时长（仅视频） */}
+            {isVideoModel && (
+              <div className={styles.genGroup}>
+                {DURATION_OPTIONS.map(opt => (
+                  <button
+                    key={opt.value}
+                    className={`${styles.genBtn} ${genSettings.duration === opt.value ? styles.genBtnActive : ''}`}
+                    onClick={() => handleDurationChange(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
-            </button>
+            )}
+
+            {/* 帧率（仅视频） */}
+            {isVideoModel && (
+              <div className={styles.genGroup}>
+                {FRAME_RATE_OPTIONS.map(opt => (
+                  <button
+                    key={opt.value}
+                    className={`${styles.genBtn} ${genSettings.frameRate === opt.value ? styles.genBtnActive : ''}`}
+                    onClick={() => handleFrameRateChange(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
+
         <input ref={fileInputRef} type="file" multiple accept={ACCEPT_TYPES} className={styles.hiddenInput} onChange={handleFileSelect} />
         <input ref={folderInputRef} type="file" className={styles.hiddenInput} onChange={handleFileSelect} {...({ webkitdirectory: '' } as unknown as React.HTMLAttributes<HTMLInputElement>)} />
       </div>

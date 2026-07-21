@@ -343,7 +343,12 @@ const AgnesImageGenSchema: ImageGenSchema = {
     const body: Record<string, any> = {
       model,
       prompt,
-      size: options?.size || '1024x768',
+      // Agnes 使用档位式 size：1K/2K/3K/4K，配合 ratio 指定宽高比
+      size: options?.size || '1K',
+    }
+    // ratio 必须配合档位式 size 使用
+    if (options?.ratio) {
+      body.ratio = options.ratio
     }
     // Agnes requires response_format inside extra_body, NOT at top level
     if (options?.responseFormat) {

@@ -1,0 +1,468 @@
+# Roven Current State
+
+Updated: 2026-07-20
+
+This file is the single entry point for the current project state. Older state files were moved to `state/archive/2026-07-legacy/` and should be treated as historical context, not as current truth.
+
+## Current Baseline
+
+Roven has reached a basic usable AtA investigate baseline.
+
+The current investigate path is:
+
+```text
+IntentClassifier
+  -> QuestionPlanner
+  -> CodeRuntime trace / references
+  -> EvidenceFormatter
+  -> GapResolver
+  -> ReasoningProtocol
+  -> local model answer
+```
+
+The current behavior is acceptable for the `report-jingjie` blood sugar unit case:
+
+- It does not keep blaming or over-analyzing `convertBs`.
+- It recognizes that structural and behavior evidence are closed.
+- It keeps semantic, contract, and causal closure open when backend field units are unknown.
+- It avoids heuristic fixes such as `tir > 100 => force mg/dL`.
+- It asks the highest value next question around `report.tir.*_value` unit contract.
+
+Expected answer shape:
+
+```text
+Current answerable:
+- Frontend evidence can answer that the issue is not an unknown conversion path: `report.tir.*_value` flows through `convertBs` before `bloodSugarRanges`.
+- The current smallest decision point is whether the `report.tir.*_value` input-unit contract matches the `convertBs` input assumption.
+
+Minimum evidence:
+- Frontend conversion behavior is known.
+- Data flow into `bloodSugarRanges` is known.
+
+Minimal missing evidence:
+- `report.tir.*_value` physical unit / preprocessing contract is not known from frontend evidence.
+
+Next ask:
+- What physical unit do report.tir.*_value fields use, and does the backend/API preprocess them according to bs_unit?
+```
+
+## Recent Fixes
+
+### AtA Closure Output
+
+`EvidenceFormatter` now emits:
+
+- `TYPED BOUNDARY FACTS`
+- `FEEDBACK / GAPS`
+- `KNOWLEDGE CLOSURE STATE`
+- `QUESTION REDUCTION`
+
+This prevents the model from treating one closed layer as full closure.
+
+### Typed Boundary Facts
+
+The formatter now separates facts that were previously conflated:
+
+```text
+isDefaultUnit display mapping = KNOWN
+convertBs behavior = KNOWN
+report.tir.*_value physical unit = UNKNOWN
+```
+
+This avoids the bad output pattern:
+
+```text
+0 是否真的代表 mmol/L 也无法确定
+```
+
+The frontend display mapping may be known while backend value unit remains unknown.
+
+### Gap Scope Reduction
+
+Unit contract gaps are now built from the current causal expression path, not from every `report.*` field visible in a multi-line snippet.
+
+For the TIR case:
+
+```text
+report.tir.high_value
+report.tir.low_value
+report.tir.very_high_value
+report.tir.very_low_value
+```
+
+are grouped as:
+
+```text
+report.tir.*_value
+```
+
+Side fields such as `report.avg_bloodsugar` and `report.device_bloodsugar_total` should not become blocking gaps unless they are on the current question path.
+
+### Prompt Boundary
+
+`ReasoningProtocol` now instructs the model to:
+
+- read `TYPED BOUNDARY FACTS` first;
+- never downgrade `KNOWN` facts into unknowns;
+- never upgrade `UNKNOWN` facts into known facts;
+- answer with maximum reachable conclusion when semantic/contract/causal closure is open;
+- avoid generating a fix diff when closure is open.
+
+Follow-up adjustment:
+
+- The previous six-section audit format was replaced because it made answers rigid and caused over-strong exclusion language.
+- The intermediate diagnosis-style format was also replaced because `Unresolved Branches` encouraged possibility-tree enumeration, which conflicts with AtA's minimum-evidence goal.
+- When closure is open, the model must answer in four sections: current answerable, minimum evidence, minimal missing evidence, and next ask.
+- Confirmed frontend behavior must not be put back into the root-cause candidate pool. For example, once `convertBs` behavior is known, "`convertBs` was not called" is downgraded; however, "`convertBs` business correctness" is still unresolved until the input contract is known.
+- "Cannot confirm final root cause" must not degrade into vague output. The answer should still state the current smallest suspicious boundary, e.g. `report.tir.*_value` data contract vs frontend conversion assumption.
+
+### P1-3: Minimal Evidence Answer Protocol
+
+Implemented on 2026-07-20:
+
+- `ReasoningProtocol` now defines AtA as: answer with the smallest necessary evidence set; if not answerable, ask only the question with the highest uncertainty reduction.
+- Closure-open answers now use `当前能回答 -> 最小依据 -> 最小缺失证据 -> 下一问`.
+- `EvidenceFormatter` now emits `MINIMAL EVIDENCE PROTOCOL`, which explicitly defines the required proof set, answer seed, the single blocking missing evidence, and the exact next ask.
+- `EvidenceFormatter` also emits `CANONICAL SYMBOL RENDERING`, a compact list of backtick-wrapped identifiers that the LLM must copy instead of rewriting.
+- `QUESTION REDUCTION` now renders only the highest-value question; alternate questions are intentionally hidden unless new evidence changes the minimum blocking gap.
+- Goal: preserve AtA epistemic caution while avoiding closure-audit output and possibility-tree enumeration.
+
+Follow-up refinement on 2026-07-21:
+
+- `TypedBoundaryFact` now carries `canonicalText`.
+- The minimal proof set is no longer just known facts. It is:
+  - Known support
+  - Blocking unknown
+- `MINIMAL EVIDENCE PROTOCOL` now emits `Required proof set for current answer` and `Answer seed`.
+- `ReasoningProtocol` instructs the model to copy Answer seed / canonicalText rather than reinterpret evidence.
+- This moves the LLM role from evidence interpreter toward evidence presenter.
+
+### P0-P2 Implementation Pass
+
+Implemented on 2026-07-20:
+
+- P0-1: `TIR`-style business concepts are now typed as `semantic-entity` instead of `symbol` and are kept as semantic context rather than traced as code symbols.
+- P0-2: CodeRuntime now distinguishes query store source (`fresh-index`, `restored-cache`, `stale-cache`, `index-failed`) and logs final SQLite query-store stats separately from incremental index deltas.
+- P0-3: GitRuntime now distinguishes `ready`, `unavailable`, and `failed`; non-git projects no longer log Git indexing as complete.
+- P1-1: ContextBuilder now accepts `VariableKnowledge` directly and logs `variables=N`, so investigate logs reflect the actual reasoning context.
+- P1-2: User expectation rules are now rendered as heuristic expectations, not facts.
+- P1-3: EvidenceFormatter now emits compact `CAUSAL PATH FRONTIER`, uses the minimal-evidence answer protocol, and owns canonical symbol rendering through `CANONICAL SYMBOL RENDERING`.
+- P2-1: Prompt rendering now caps gap rendering, avoids oversized node snippets, and full prompt logging is gated behind `ROVEN_DEBUG_PROMPT=1`.
+- P2-2: Field paths in gap/question sections are wrapped as code literals, e.g. `report.tir.*_value`.
+
+## Current Known Issues
+
+### P1-4: Domain-Specific Prompt Leakage
+
+Status: identified, intentionally deferred until the current `report-jingjie` output issue is stable.
+
+Observed issue:
+
+Some `report-jingjie` / blood-sugar specific examples and heuristics were added directly into generic planner/evidence prompts while stabilizing the unit-mismatch case.
+
+Examples currently present in generic code paths include:
+
+```text
+convertBs
+unit == 1 ? 18 : 1
+report.tir.*_value
+TIR
+mg/dL / mmol/L
+tir > 100
+```
+
+Why this is a problem:
+
+- The generic AtA framework should not carry a specific app/domain's function names or field paths.
+- These examples can bias unrelated projects toward unit-conversion explanations.
+- `Canonical Symbol Rendering` and `Answer Seed` should be generic evidence-ownership mechanisms, not hardcoded blood-sugar case fixes.
+
+Current diagnosis:
+
+```text
+AtA protocol direction: acceptable
+Runtime / planner flow: acceptable
+Problem boundary: domain-specific heuristics and generic evidence protocol are mixed together
+```
+
+Deferred cleanup direction:
+
+- Keep generic prompts as abstract principles only:
+  - behavior known does not imply business correctness;
+  - type/number does not imply contract;
+  - heuristic expectation is not code evidence;
+  - UI display text cannot prove data-layer truth.
+- Move `report.tir.*_value`, `TIR`, `mg/dL`, `mmol/L`, `18`, and similar rules into a domain heuristic layer or fixture-specific detector.
+- Make `TypedBoundaryFact.canonicalText` generic-template driven rather than blood-sugar-case driven.
+- Domain heuristics may assist extraction, but should not leak into `ReasoningProtocol` global system prompt.
+
+### P0-1: Semantic Entity vs Code Symbol
+
+Status: implemented first pass.
+
+Observed issue:
+
+```text
+FOCUS ENTITIES:
+isDefaultUnit, bloodSugarRanges, TIR
+
+TIR trace failed
+```
+
+`TIR` is often a UI/business concept, not a code symbol. It should not always go through `findReferences()` as a symbol.
+
+Desired model:
+
+```text
+TIR
+  -> semantic entity
+  -> related code symbols / fields:
+     - report.tir
+     - bloodSugarRanges
+     - UI labels
+```
+
+Required change:
+
+- Add entity kind separation: `symbol` vs `semantic-entity` vs `ui-label`.
+- Route semantic entities through relation expansion instead of direct symbol trace.
+
+Current implementation:
+
+- `QuestionPlanner` classifies known domain abbreviations such as `TIR` as `semantic-entity`.
+- Chat investigate keeps semantic entities as context and skips direct `traceVariable()`.
+- Remaining future work: richer relation expansion from semantic entities to code fields beyond the current heuristic.
+
+### P0-2: Runtime Index State Inconsistency
+
+Status: implemented first pass.
+
+Observed issue:
+
+```text
+[CodeRuntime] Indexed: 38 files, 0 symbols, 0 refs, 0 call edges, 0 deps, 0 assignments
+```
+
+but later:
+
+```text
+findReferences(...) -> refs found
+traceVariable(...) -> VariableKnowledge found
+```
+
+This suggests the logging/index status may not reflect the query store actually used. There may be two state sources:
+
+- runtime indexing status;
+- persisted ProjectStore / SQLite cache.
+
+Risk:
+
+- stale cache may be treated as fresh index;
+- failed reindex may still answer from old data;
+- diagnostics become misleading.
+
+Required change:
+
+- Distinguish `fresh-index`, `restored-cache`, `stale-cache`, and `index-failed`.
+- Log the source of query results.
+- Do not report `0 symbols` and then silently query a populated cache without explaining the source.
+
+Current implementation:
+
+- CodeRuntime exposes `getIndexState()`.
+- Index logs now separate `Indexed delta` from final `Query store ready`.
+- Restored SQLite cache logs final query-store stats.
+- Remaining future work: surface query source inline with every individual query result if needed.
+
+### P0-3: GitRuntime Failure State
+
+Status: implemented first pass.
+
+Observed issue:
+
+```text
+fatal: not a git repository
+[Runtime] Git indexing complete
+```
+
+This is unsafe state reporting. A failed git index should not be marked complete.
+
+Required change:
+
+- Introduce GitRuntime availability state: `unavailable | failed | ready`.
+- Preserve the error reason.
+- If git is unavailable, downstream planner must know it is unavailable, not empty.
+
+Current implementation:
+
+- GitRuntime exposes `getIndexState()` with `availability = ready | unavailable | failed`.
+- Non-git projects set GitRuntime to unavailable/error and preserve the reason.
+- `/runtime/index-sync` returns partial success when code indexing succeeds but git is unavailable.
+
+### P1-1: ContextBuilder Chain Not Fully Trusted
+
+Status: implemented first pass.
+
+Observed issue:
+
+```text
+[ContextBuilder] build:
+symbols=0
+components=0
+files=0
+searchHits=0
+git=0
+```
+
+while tracing and references were available before reasoning.
+
+Risk:
+
+- ReasoningProtocol may be receiving custom `VariableKnowledge` directly while `ContextBuilder` appears empty.
+- Logs imply a broken or bypassed context path.
+
+Required change:
+
+- Clarify what `ContextBuilder` owns in the online investigate route.
+- Either wire traced knowledge into ContextBuilder or stop logging empty ContextBuilder stats as if they represent the final reasoning context.
+
+Current implementation:
+
+- ContextBuilder now has `addVariableKnowledge()`.
+- Online investigate uses ContextBuilder for traced VariableKnowledge instead of building an empty context and mutating it afterward.
+- ContextBuilder logs include `variables=N`.
+
+### P1-2: Information Layer Types Need Tightening
+
+Status: implemented first pass.
+
+Current layers include:
+
+- core question
+- user symptom
+- code surface
+- user expectation rule
+- scope
+- raw context
+
+`user expectation rule` can be useful, but it is heuristic. It must not be treated as a fact.
+
+Required change:
+
+- Mark expectation as `hypothesis` or `heuristic`.
+- Keep it below code facts and typed boundary facts.
+- Prevent it from becoming a root-cause premise.
+
+Current implementation:
+
+- `user-expectation` was replaced by `heuristic`.
+- The rendered layer title is now `启发式期望`.
+- Reasoning constraints explicitly say heuristic expectations are not facts or interface contracts.
+
+### P1-3: Evidence Graph Still Mostly List-Shaped
+
+Status: implemented first pass.
+
+Current output is improved but still largely list-based:
+
+```text
+D1, D2, ...
+G1, G2, ...
+T1, T2, ...
+```
+
+Desired structure:
+
+```text
+user symptom
+  -> UI display
+  -> bloodSugarRanges
+  -> convertBs
+  -> report.tir.*_value
+  -> backend contract
+```
+
+Required change:
+
+- Build a causal-path evidence graph.
+- Use graph path membership to decide blocking vs irrelevant gaps.
+- Let question reduction operate on graph frontier nodes.
+
+Current implementation:
+
+- EvidenceFormatter now renders `CAUSAL PATH FRONTIER`.
+- The path highlights display, assignment/source, transform, and frontier contract gap.
+- Remaining future work: replace heuristic path rendering with a real graph data structure used by GapResolver.
+
+### P2-1: Token Budget
+
+Status: implemented first pass.
+
+Current prompt can reach about 16k estimated tokens:
+
+```text
+context: 2 variables, 2 symbols, 26 gaps, 11317 tokens
+prompt total: ~16052 tokens
+```
+
+This is not the first blocker now, but it must be addressed after correctness.
+
+Likely fixes:
+
+- Reduce repeated code snippets.
+- Render only current causal path.
+- Collapse grouped gaps.
+- Use typed facts as the primary reasoning substrate and keep source snippets as references.
+- Move full prompt logging behind a debug flag.
+
+Current implementation:
+
+- Gap rendering is capped.
+- Node snippets render only when they fit the node token budget.
+- Full prompt logging requires `ROVEN_DEBUG_PROMPT=1`.
+- Causal frontier and typed facts are now the compact primary reasoning substrate.
+
+### P2-2: Reference Formatting Drift
+
+Status: implemented first pass.
+
+Observed output issue:
+
+```text
+report.tir.*value
+```
+
+should remain:
+
+```text
+report.tir.*_value
+```
+
+This is a model rendering issue. It can be reduced by wrapping literal field names in backticks in prompt sections.
+
+Current implementation:
+
+- Gap targets, contract fields, and highest-value questions wrap field paths in backticks.
+- Example: `report.tir.*_value`.
+
+## Near-Term Priority
+
+Recommended order:
+
+1. P0-1: Fix entity typing: separate semantic entities such as `TIR` from code symbols.
+2. P0-2 / P0-3: Fix runtime status truthfulness: CodeRuntime cache/index source and GitRuntime failure state.
+3. P1-1: Tighten ContextBuilder ownership and logging.
+4. P1-2: Convert expectation rules into explicit heuristic/hypothesis layer.
+5. P2-1: Start token reduction after the above correctness issues are stable.
+
+## Archived Files
+
+Historical state files are under:
+
+```text
+state/archive/2026-07-legacy/
+```
+
+They include older architecture notes, roadmap snapshots, long development logs, traversal progress, variable trace progress, and the previous Planner V3 diagnosis documents.
+
+Use them only for historical context. For current work, start from this file.

@@ -1,18 +1,20 @@
 /**
- * Reasoning Protocol — dual-chain evidence → LLM.
+ * Reasoning Protocol — question plan + layered facts → LLM.
  *
  * Current investigate path:
- *   Runtime trace → Data Flow Chain + Semantic Flow Chain
- *   Evidence Compiler → compact context + Feedback/Gaps
- *   LLM → conclusion only when both chains can be aligned
+ *   QuestionPlanner → core question + information layers
+ *   Runtime trace → code facts + observed context
+ *   Evidence Formatter → compact context + Feedback/Gaps
+ *   LLM → conclusion only when required information is present
  *
  * The old JSON facts protocol remains as a legacy non-streaming fallback, but
- * the live route uses runStreaming() and the dual-chain compiler.
+ * the live route uses runStreaming() and the anchored formatter.
  */
 
-import type { Context, ExtractedFacts, ReasoningResult } from './types.js'
+import type { Context, ExtractedFacts, QuestionPlan, ReasoningResult } from './types.js'
 import { formatContext } from './evidenceFormatter.js'
 import type { SymbolEntry } from './evidenceFormatter.js'
+import { resolveGaps, formatOpenGapsForRetrieval, formatClosedGapsForLLM, type ResolvedFacts } from './gapResolver.js'
 
 // ─── LLM 调用接口 ──────────────────────────────────────
 
@@ -40,6 +42,15 @@ export type StreamingLLMCallFn = (
   options?: LLMCallOptions & { signal?: AbortSignal },
 ) => Promise<void>
 
+type RootCauseType = NonNullable<ReasoningResult['rootCause']>['type']
+
+/** 模型无关的近似值；真实 prompt token 以 Ollama prompt_eval_count 为准。 */
+function estimatePromptTokens(text: string): number {
+  const chineseChars = (text.match(/[一-鿿]/g) || []).length
+  const otherChars = text.length - chineseChars
+  return Math.ceil(chineseChars * 1.5 + otherChars * 0.35)
+}
+
 // ─── Prompts ───────────────────────────────────────────
 
 /** Stage 1: FACT Extractor prompt */
@@ -57,21 +68,29 @@ const REASONING_PROMPT = `基于下方代码事实，定位问题根因并给出
 
 直接给结论，格式随意。如果可以修复，用 diff 格式。`
 
-/** Streaming investigate prompt: consume dual-chain evidence, do not invent missing links. */
-const SINGLE_SHOT_PROMPT = `你是代码调试助手。你会收到 Evidence Compiler 产出的双链路上下文：
-- Data Flow Chain：代码/变量真实执行路径
-- Semantic Flow Chain：UI、用户感知、症状
-- Feedback / Gaps：当前缺少的证据和下一步检索方向
-- Competing Hypotheses：按证据强度排序的因果候选（互相排斥）
+/** Streaming investigate prompt: consume anchored question + layered evidence. */
+const SINGLE_SHOT_PROMPT = `你是 Roven 的 AtA 调试助手。AtA 的核心不是完整审计，而是：用最少必要证据回答当前最正确的答案；如果还不能回答，只问最能减少不确定性的那个问题。
 
 回答必须用中文，且遵守：
-1. 先对齐两条链路：Data Flow 能证明什么，Semantic Flow 说明用户看到了什么
-2. 每个关键判断引用 D* 或 S* 证据编号
-3. 如果任一链路断开，输出”证据不足”和 G* 缺口，不要生成 diff
-4. 不要把 UI 展示文本反推成数据真实取值
-5. 只有当 Data Flow 与 Semantic Flow 闭环时，才给确定根因和修复 diff
-6. 从 Competing Hypotheses 中选择一个作为根因，说明为什么排除其他候选
-7. 如果所有候选都是 weak/unsupported，输出”证据不足”而非强行猜测`
+1. 先读取 QUESTION PLAN 的 CORE QUESTION，再读取 MINIMAL EVIDENCE PROTOCOL 的 Required proof set 和 Answer seed；TYPED BOUNDARY FACTS / KNOWLEDGE CLOSURE STATE / QUESTION REDUCTION 只作为边界校验
+2. 如果 structural / behavior / semantic / contract / causal 任一关键层为 OPEN，只能输出“当前能回答 + 最小依据 + 最小缺失证据 + 下一问”，不要输出确定根因或修复 diff
+3. TYPED BOUNDARY FACTS 中的 KNOWN 事实不能再被描述为未知；UNKNOWN 事实不能被补造成已知
+4. 已知单位控制值的编码含义，不等于已知后端数值字段的物理单位；number 类型也不等于单位契约
+5. 启发式期望只能作为待验证假设，不能当作代码事实或接口契约
+6. 证据置信等级：D*（confirmed）可作代码事实；S*（strong-inference）辅助；I*（weak-inference）禁止作根因证据
+7. 每个关键判断必须引用 D* 证据编号，S*/I* 只能辅助理解
+8. 不要把 UI 展示文本反推成 Data 层真实取值
+9. 不要用数值阈值猜单位作为修复，除非代码或接口契约明确定义了该规则
+10. 只有五层 closure 均 CLOSED，才给确定根因和修复 diff
+11. Evidence layer owns symbol rendering：所有字段名、函数名、变量名、路径模式和代码字面量必须从 Answer seed / canonicalText / 反引号内容复制；不要自己重写、归一化、翻译或补全标识符
+12. 区分“代码行为已知”和“业务正确性已证明”：确认 \`convertBs\` 的执行行为，不等于证明 \`convertBs\` 系数符合业务契约
+13. 不要枚举完整可能性树；只保留会改变当前答案的最小缺失证据
+
+如果 closure 未闭合，必须严格按以下结构回答：
+1. 当前能回答：优先复用 MINIMAL EVIDENCE PROTOCOL 的“当前能回答” Answer seed，最多压缩措辞，不要改写标识符
+2. 最小依据：复制 MINIMAL EVIDENCE PROTOCOL 的“最小依据”，必须同时包含 Known support 和 Blocking unknown
+3. 最小缺失证据：复制 MINIMAL EVIDENCE PROTOCOL 的“最小缺失证据”，只写 1 条
+4. 下一问：复制 MINIMAL EVIDENCE PROTOCOL 或 QUESTION REDUCTION 的下一问，保留其中所有反引号字段名`
 
 // ─── Protocol 实现 ─────────────────────────────────────
 
@@ -117,7 +136,7 @@ export class ReasoningProtocol {
   }
 
   /**
-   * 流式推理协议：Runtime 双链路证据 → Evidence Compiler → 1 次 LLM 调用。
+   * 流式推理协议：Question Plan + Runtime facts → Evidence Formatter → 1 次 LLM 调用。
    */
   async runStreaming(
     context: Context,
@@ -127,6 +146,7 @@ export class ReasoningProtocol {
     userMessage?: string,
     templateEntities?: string[],
     symbolEntries?: SymbolEntry[],
+    questionPlan?: QuestionPlan,
   ): Promise<ReasoningResult> {
     if (!this.streamingLlmCall) {
       throw new Error('StreamingLLMCallFn not provided, cannot use runStreaming()')
@@ -134,24 +154,48 @@ export class ReasoningProtocol {
 
     console.log('[ReasoningProtocol] Starting streaming protocol (single LLM call)')
 
-    // ─── 构建双链路 Evidence Compiler prompt ────────
-    const userPrompt = this.buildSingleShotPrompt(context, metadata, userMessage, templateEntities, symbolEntries)
-    console.log(`[ReasoningProtocol] prompt: system=${SINGLE_SHOT_PROMPT.length} chars, user=${userPrompt.length} chars`)
-    console.log(`[ReasoningProtocol] ===== FULL USER PROMPT START =====`)
-    console.log(userPrompt)
-    console.log(`[ReasoningProtocol] ===== FULL USER PROMPT END =====`)
+    // ─── 构建问题锚点 + 信息分层 prompt ────────
+    const { text: basePrompt, gaps, goal } = this.buildSingleShotPrompt(
+      context, metadata, userMessage, templateEntities, symbolEntries, questionPlan,
+    )
+
+    // ─── Gap Resolver ────────────────────────────────
+    // 空 resolvedFacts（单轮无法预知答案），但 Gap Resolver 仍可区分 OPEN / IRRELEVANT
+    const resolvedFacts: ResolvedFacts = {}
+    const coreQuestion = questionPlan?.coreQuestion || userMessage || ''
+    const gapResult = resolveGaps(gaps, resolvedFacts, coreQuestion)
+
+    const closedSection = formatClosedGapsForLLM(gapResult.closedGaps, gaps)
+    const openSection = formatOpenGapsForRetrieval(gapResult.blockingGaps, gaps)
+
+    // 组装最终 user prompt
+    const parts: string[] = [basePrompt]
+    if (closedSection) parts.push(closedSection)
+    if (openSection) parts.push(openSection)
+    const userPrompt = parts.join('\n')
+
+    const finalMessages: LLMMessage[] = [
+      { role: 'system', content: SINGLE_SHOT_PROMPT },
+      { role: 'user', content: userPrompt },
+    ]
+    const systemTokens = estimatePromptTokens(SINGLE_SHOT_PROMPT)
+    const userTokens = estimatePromptTokens(userPrompt)
+    console.log(`[ReasoningProtocol] prompt size: system=${SINGLE_SHOT_PROMPT.length} chars/~${systemTokens} tokens, user=${userPrompt.length} chars/~${userTokens} tokens, total=~${systemTokens + userTokens} tokens`)
+    console.log(`[ReasoningProtocol] gaps: ${gapResult.closedGaps.length} closed, ${gapResult.blockingGaps.length} open, ${gapResult.resolutions.length - gapResult.blockingGaps.length - gapResult.closedGaps.length} irrelevant`)
+    if (process.env.ROVEN_DEBUG_PROMPT === '1') {
+      console.log('[ReasoningProtocol] ===== FINAL LOCAL MODEL MESSAGES START =====')
+      console.log(JSON.stringify(finalMessages, null, 2))
+      console.log('[ReasoningProtocol] ===== FINAL LOCAL MODEL MESSAGES END =====')
+    }
 
     // ─── 流式 LLM 调用 ───────────────────────────────
-    // 策略：Evidence Compiler 已经把注意力限定到 Data/Semantic 双链路。
+    // 策略：Question Plan 已经把注意力限定到核心问题。
     // 不做格式 gate，但要求模型引用证据编号并显式处理 gaps。
     let accumulated = ''
 
     try {
       await this.streamingLlmCall(
-        [
-          { role: 'system', content: SINGLE_SHOT_PROMPT },
-          { role: 'user', content: userPrompt },
-        ],
+        finalMessages,
         (token, type) => {
           accumulated += token
           // 直接推送所有 token
@@ -297,29 +341,35 @@ export class ReasoningProtocol {
     userMessage?: string,
     templateEntities?: string[],
     symbolEntries?: SymbolEntry[],
-  ): string {
+    questionPlan?: QuestionPlan,
+  ): { text: string; gaps: import('./types.js').EvidenceGap[]; goal: string } {
     const parts: string[] = []
+    let gaps: import('./types.js').EvidenceGap[] = []
+    let goal = ''
 
     if (metadata) {
       parts.push(`项目信息：\n${metadata}`)
     }
 
-    // 用 formatContext 构建双链路上下文
+    // 用 formatContext 构建问题锚点 + 信息分层上下文
     const knowledge = context.multiKnowledge || (context.variableKnowledge ? [context.variableKnowledge] : [])
     if (knowledge.length > 0) {
       const formatted = formatContext(
         knowledge,
         symbolEntries || [],
-        userMessage || '',
+        questionPlan?.coreQuestion || userMessage || '',
         templateEntities || [],
         1500,
+        questionPlan,
       )
       parts.push(formatted.text)
+      gaps = formatted.gaps
+      goal = formatted.goal
       console.log(`[ReasoningProtocol] context: ${formatted.evidenceBlocks.length} variables, ${formatted.symbolMap.length} symbols, ${formatted.gaps.length} gaps, ${formatted.totalTokens} tokens`)
       console.log(`[ReasoningProtocol] goal: ${formatted.goal}`)
     }
 
-    return parts.join('\n')
+    return { text: parts.join('\n'), gaps, goal }
   }
 
   /**
@@ -338,7 +388,7 @@ export class ReasoningProtocol {
       const evidenceMatch = rcText.match(/证据[：:]\s*(.+)/)
 
       const typeStr = typeMatch?.[1]?.trim() || ''
-      let type: ReasoningResult['rootCause']['type'] = 'contract_undefined'
+      let type: RootCauseType = 'contract_undefined'
       if (typeStr.includes('前端')) type = 'frontend'
       else if (typeStr.includes('后端')) type = 'backend'
       else if (typeStr.includes('证据不足') || typeStr.includes('无法')) {
@@ -396,7 +446,7 @@ export class ReasoningProtocol {
       const evidenceMatch = rcText.match(/证据[：:]\s*(.+)/)
 
       const typeStr = typeMatch?.[1]?.trim() || ''
-      let type: ReasoningResult['rootCause']['type'] = 'contract_undefined'
+      let type: RootCauseType = 'contract_undefined'
       if (typeStr.includes('前端')) type = 'frontend'
       else if (typeStr.includes('后端')) type = 'backend'
       else if (typeStr.includes('证据不足') || typeStr.includes('无法')) {

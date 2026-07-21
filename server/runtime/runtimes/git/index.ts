@@ -25,6 +25,8 @@ export class GitRuntime implements Runtime {
   private rootPath: string | null = null
   private store: GitStore | null = null
   private queryEngine: QueryEngine | null = null
+  private availability: 'unknown' | 'ready' | 'unavailable' | 'failed' = 'unknown'
+  private lastError: string | null = null
   private eventHandlers = new Map<string, Set<EventHandler>>()
 
   getCapabilities(): Capability {
@@ -41,56 +43,86 @@ export class GitRuntime implements Runtime {
     this.status = 'ready'
   }
 
+  getIndexState(): {
+    status: typeof this.status
+    availability: typeof this.availability
+    error?: string
+  } {
+    return {
+      status: this.status,
+      availability: this.availability,
+      error: this.lastError ?? undefined,
+    }
+  }
+
   async index(rootPath: string): Promise<void> {
-    if (!isGitRepo(rootPath)) {
-      this.status = 'error'
-      this.emit({ type: 'index:error', payload: { error: 'Not a git repository' } })
-      return
-    }
-
     this.rootPath = rootPath
-    this.store = new GitStore(rootPath)
-    this.store.clearAll()
+    this.status = 'initializing'
+    this.availability = 'unknown'
+    this.lastError = null
 
-    this.emit({ type: 'index:start', payload: { rootPath } })
+    if (!isGitRepo(rootPath)) {
+      const message = 'Not a git repository'
+      this.queryEngine = null
+      this.status = 'error'
+      this.availability = 'unavailable'
+      this.lastError = message
+      this.emit({ type: 'index:error', payload: { error: message } })
+      throw new Error(message)
+    }
 
-    // 1. 索引提交历史
-    const commits = scanCommits(rootPath, 500)
-    for (const commit of commits) {
-      this.store.addCommit({
-        hash: commit.hash,
-        shortHash: commit.shortHash,
-        author: commit.author,
-        email: commit.email,
-        date: commit.date,
-        message: commit.message,
-      })
-      for (const file of commit.files) {
-        this.store.addFileChange({
-          commitHash: commit.hash,
-          filePath: file.filePath,
-          changeType: file.changeType,
-          additions: file.additions,
-          deletions: file.deletions,
+    try {
+      this.store = new GitStore(rootPath)
+      this.store.clearAll()
+
+      this.emit({ type: 'index:start', payload: { rootPath } })
+
+      // 1. 索引提交历史
+      const commits = scanCommits(rootPath, 500)
+      for (const commit of commits) {
+        this.store.addCommit({
+          hash: commit.hash,
+          shortHash: commit.shortHash,
+          author: commit.author,
+          email: commit.email,
+          date: commit.date,
+          message: commit.message,
         })
+        for (const file of commit.files) {
+          this.store.addFileChange({
+            commitHash: commit.hash,
+            filePath: file.filePath,
+            changeType: file.changeType,
+            additions: file.additions,
+            deletions: file.deletions,
+          })
+        }
       }
+
+      this.emit({ type: 'index:commits', payload: { count: commits.length } })
+
+      // 2. 索引分支
+      const branches = scanBranches(rootPath)
+      for (const branch of branches) {
+        this.store.addBranch(branch)
+      }
+
+      this.emit({ type: 'index:branches', payload: { count: branches.length } })
+
+      // 3. 初始化查询引擎
+      this.queryEngine = new QueryEngine(this.store, rootPath)
+
+      this.status = 'ready'
+      this.availability = 'ready'
+      this.emit({ type: 'index:complete', payload: { commits: commits.length, branches: branches.length } })
+    } catch (err: any) {
+      this.queryEngine = null
+      this.status = 'error'
+      this.availability = 'failed'
+      this.lastError = err.message
+      this.emit({ type: 'index:error', payload: { error: err.message } })
+      throw err
     }
-
-    this.emit({ type: 'index:commits', payload: { count: commits.length } })
-
-    // 2. 索引分支
-    const branches = scanBranches(rootPath)
-    for (const branch of branches) {
-      this.store.addBranch(branch)
-    }
-
-    this.emit({ type: 'index:branches', payload: { count: branches.length } })
-
-    // 3. 初始化查询引擎
-    this.queryEngine = new QueryEngine(this.store, rootPath)
-
-    this.status = 'ready'
-    this.emit({ type: 'index:complete', payload: { commits: commits.length, branches: branches.length } })
   }
 
   /**
@@ -99,9 +131,21 @@ export class GitRuntime implements Runtime {
   setRootPath(rootPath: string): void {
     if (this.rootPath === rootPath && this.queryEngine) return
     this.rootPath = rootPath
+    if (!isGitRepo(rootPath)) {
+      this.store?.close()
+      this.store = null
+      this.queryEngine = null
+      this.status = 'error'
+      this.availability = 'unavailable'
+      this.lastError = 'Not a git repository'
+      console.log(`[GitRuntime] Unavailable: ${rootPath} is not a git repository`)
+      return
+    }
     this.store = new GitStore(rootPath)
     this.queryEngine = new QueryEngine(this.store, rootPath)
     this.status = 'ready'
+    this.availability = 'ready'
+    this.lastError = null
     console.log(`[GitRuntime] Restored from SQLite: ${rootPath}`)
   }
 
@@ -166,6 +210,8 @@ export class GitRuntime implements Runtime {
     this.store = null
     this.queryEngine = null
     this.rootPath = null
+    this.availability = 'unknown'
+    this.lastError = null
     this.eventHandlers.clear()
     this.status = 'idle'
   }

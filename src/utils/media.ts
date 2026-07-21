@@ -19,18 +19,37 @@ export function readFileAsDataURL(file: File): Promise<string> {
 }
 
 /**
- * 保存 base64 图片到服务器本地 ~/.roven/media/
- * 返回保存后的文件路径
+ * 保存 base64 图片到服务器本地 ~/.roven/files/images/
+ * 或下载远程 URL 并保存到本地
+ * 返回保存后的本地文件路径
  */
-export async function saveImageToServer(dataUrl: string, filename?: string): Promise<string> {
+export async function saveMediaToServer(params: {
+  dataUrl?: string
+  url?: string
+  filename?: string
+}): Promise<string> {
   const resp = await fetch(`${MEDIA_API}/save`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ dataUrl, filename }),
+    body: JSON.stringify(params),
   })
   const data = await resp.json()
-  if (!data.success) throw new Error(data.error || 'Failed to save image')
+  if (!data.success) throw new Error(data.error || 'Failed to save media')
   return data.filePath
+}
+
+/**
+ * 保存 base64 图片（兼容旧接口）
+ */
+export async function saveImageToServer(dataUrl: string, filename?: string): Promise<string> {
+  return saveMediaToServer({ dataUrl, filename })
+}
+
+/**
+ * 保存远程视频 URL 到本地
+ */
+export async function saveVideoToServer(url: string, filename?: string): Promise<string> {
+  return saveMediaToServer({ url, filename })
 }
 
 /**
@@ -67,6 +86,7 @@ export async function generateMedia(params: {
   endpoint: string
   n?: number
   size?: string
+  ratio?: string
 }): Promise<{ url?: string; b64_json?: string }[]> {
   // 视频生成可能需要很长时间，不用 AbortSignal 超时
   const resp = await fetch('http://localhost:3900/api/chat/generate', {

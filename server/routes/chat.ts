@@ -2,10 +2,12 @@ import { Router } from 'express'
 import { CodeRuntime } from '../runtime/runtimes/code/index.js'
 import { GitRuntime } from '../runtime/runtimes/git/index.js'
 import { IntentClassifier } from '../runtime/actions/intentClassifier.js'
+import { RenameEngine } from '../runtime/actions/renameEngine.js'
 import { ToolExecutor, ContextBuilder, PromptBuilder } from '../runtime/planner/index.js'
 import { detectProjectMetadata } from '../runtime/planner/metadataDetector.js'
 import { DiffEngine } from '../runtime/actions/diffEngine.js'
 import { ReasoningProtocol } from '../runtime/planner/reasoningProtocol.js'
+import { IntentType } from '../runtime/actions/types.js'
 import type { LLMCallFn, StreamingLLMCallFn, LLMMessage } from '../runtime/planner/reasoningProtocol.js'
 const router = Router()
 
@@ -80,7 +82,11 @@ async function streamOllamaWithCallback(
 
   const decoder = new TextDecoder()
   let buffer = ''
-  let tokenCount = 0
+  let contentChunks = 0
+  let promptEvalCount: number | undefined
+  let evalCount: number | undefined
+  let promptEvalDuration: number | undefined
+  let evalDuration: number | undefined
   const startTime = Date.now()
 
   while (true) {
@@ -98,9 +104,16 @@ async function streamOllamaWithCallback(
         const content = data.message?.content
         const thinking = data.message?.thinking
 
+        if (data.done) {
+          if (typeof data.prompt_eval_count === 'number') promptEvalCount = data.prompt_eval_count
+          if (typeof data.eval_count === 'number') evalCount = data.eval_count
+          if (typeof data.prompt_eval_duration === 'number') promptEvalDuration = data.prompt_eval_duration
+          if (typeof data.eval_duration === 'number') evalDuration = data.eval_duration
+        }
+
         if (content) {
-          tokenCount++
-          if (tokenCount === 1) {
+          contentChunks++
+          if (contentChunks === 1) {
             console.log(`[streamOllamaWithCallback] first token from Ollama at ${Date.now() - startTime}ms`)
           }
           onToken(content, 'content')
@@ -112,7 +125,11 @@ async function streamOllamaWithCallback(
     }
   }
 
-  console.log(`[streamOllamaWithCallback] done, ${tokenCount} tokens`)
+  console.log(`[streamOllamaWithCallback] done, ${contentChunks} content chunks`)
+  console.log(`[streamOllamaWithCallback] token usage: prompt=${promptEvalCount ?? 'unavailable'}, generated=${evalCount ?? 'unavailable'}, total=${promptEvalCount !== undefined && evalCount !== undefined ? promptEvalCount + evalCount : 'unavailable'}`)
+  if (promptEvalDuration !== undefined || evalDuration !== undefined) {
+    console.log(`[streamOllamaWithCallback] timing: prompt=${promptEvalDuration !== undefined ? `${(promptEvalDuration / 1e9).toFixed(2)}s` : 'unavailable'}, generation=${evalDuration !== undefined ? `${(evalDuration / 1e9).toFixed(2)}s` : 'unavailable'}`)
+  }
 }
 
 // 共享 Runtime 实例（与 runtime.ts 同一个）
@@ -502,6 +519,75 @@ router.post('/', async (req, res) => {
       if (intentClassifier && toolExecutor) {
         toolExecutor.setRootPath(projectPath)
 
+        // ─── 优先检测 rename 意图：简单符号修改不走 LLM ───
+        if (codeRuntime && intentClassifier) {
+          try {
+            const renameResult = await intentClassifier.classify(projectPath, lastUserMsg.content)
+            // 简单 rename：符号唯一存在于索引中，置信度 >= 0.8
+            // → 直接用 RenameEngine 生成 diff，不走 LLM
+            if (
+              renameResult.type === IntentType.Rename &&
+              renameResult.symbolFile &&
+              renameResult.symbolLine &&
+              renameResult.confidence >= 0.8
+            ) {
+              console.log(`[Chat] Simple rename detected: ${renameResult.oldName} → ${renameResult.newName} (confidence=${renameResult.confidence}), skipping LLM`)
+              const renameEngine = new RenameEngine(projectPath, codeRuntime)
+              const plan = await renameEngine.rename(
+                renameResult.symbolFile,
+                renameResult.symbolLine,
+                1,
+                renameResult.newName!,
+              )
+              const diffs = plan.patches.map((patch) => {
+                const snippet = DiffEngine.extractSnippet(patch, 10)
+                return { filePath: patch.filePath, before: snippet.before, after: snippet.after }
+              })
+              const summary = plan.patches.length === 1
+                ? `修改 ${plan.patches[0].filePath}`
+                : `${plan.patches.length} 个文件`
+              res.setHeader('Content-Type', 'text/event-stream')
+              res.setHeader('Cache-Control', 'no-cache')
+              res.setHeader('Connection', 'keep-alive')
+              res.flushHeaders()
+              res.write(`data: ${JSON.stringify({ content: `已生成修改预览（来源：符号索引）：\n`, done: false })}\n\n`)
+              res.write(`data: ${JSON.stringify({ content: '', done: true, action: {
+                type: 'proposal',
+                source: 'runtime',
+                planId: plan.id,
+                risk: plan.risk,
+                riskReasons: plan.impact.riskReasons,
+                files: plan.patches.map(p => p.filePath),
+                diffs,
+                status: 'pending',
+                summary: `${summary}，+${plan.impact.referenceCount - plan.impact.definitions} 处引用`,
+              } })}\n\n`)
+              res.end()
+              return
+            }
+            // 歧义 rename：多个同名符号 → 返回候选列表
+            if (renameResult.type === IntentType.Ambiguous && renameResult.ambiguousSymbols) {
+              console.log(`[Chat] Ambiguous rename: ${renameResult.oldName} → ${renameResult.newName}, ${renameResult.ambiguousSymbols.length} candidates`)
+              res.setHeader('Content-Type', 'text/event-stream')
+              res.setHeader('Cache-Control', 'no-cache')
+              res.setHeader('Connection', 'keep-alive')
+              res.flushHeaders()
+              const candidates = renameResult.ambiguousSymbols.map(s => ({ name: s.name, file: s.file, line: s.line, kind: s.kind }))
+              res.write(`data: ${JSON.stringify({ content: `找到 ${candidates.length} 个同名符号 "${renameResult.oldName}"，请选择要修改的具体位置：\n\n${candidates.map((c, i) => `${i + 1}. ${c.file}:${c.line} (${c.kind})`).join('\n')}\n`, done: false })}\n\n`)
+              res.write(`data: ${JSON.stringify({ content: '', done: true, action: {
+                type: 'ambiguous',
+                oldName: renameResult.oldName,
+                newName: renameResult.newName,
+                candidates,
+              } })}\n\n`)
+              res.end()
+              return
+            }
+          } catch (renameErr: any) {
+            console.log(`[Chat] Rename detection failed (falling through to LLM): ${renameErr.message}`)
+          }
+        }
+
         try {
           const t0 = Date.now()
           const intentResult = await intentClassifier.classifyQuery(lastUserMsg.content)
@@ -510,22 +596,32 @@ router.post('/', async (req, res) => {
 
           if (intentResult.entity && intentResult.confidence >= 0.7) {
             if (intentResult.intent === 'investigate') {
-              // ─── investigate：双链路证据 → Evidence Compiler → LLM ──
+              // ─── investigate：Question Planner → 信息分层证据 → LLM ──
+              const questionPlan = intentResult.questionPlan
               const entities = intentResult.entities || [intentResult.entity]
               const allKnowledge: any[] = []
 
+              if (questionPlan) {
+                process.stdout.write(`[Planner] core question: ${questionPlan.coreQuestion}\n`)
+                process.stdout.write(`[Planner] information layers: ${questionPlan.informationLayers.map(layer => layer.title).join(', ')}\n`)
+              }
               process.stdout.write(`[Planner] entities to trace: ${entities.map(e => `${e.name}(${e.type})`).join(', ')}\n`)
               for (const entity of entities) {
+                if (entity.type === 'semantic-entity' || entity.type === 'ui-label' || entity.type === 'unknown') {
+                  process.stdout.write(`[Planner]   ~ ${entity.name} is ${entity.type}; kept as semantic context, not traced as code symbol\n`)
+                  continue
+                }
                 const traceResult = await toolExecutor.trace(entity)
                 if (traceResult.success && traceResult.data) {
+                  const traceData = traceResult.data
                   // shape guard: 只有 VariableKnowledge（有 definition 字段）才能进 multiKnowledge
                   // trace fallback 到 lookup 返回的是 LookupSymbolResult，结构不同
-                  if ('definition' in traceResult.data && traceResult.data.definition) {
-                    allKnowledge.push(traceResult.data)
-                    process.stdout.write(`[Planner]   ✓ ${entity.name} traced OK (VariableKnowledge)\n`)
-                  } else {
-                    process.stdout.write(`[Planner]   ~ ${entity.name} trace returned lookup result (skipped)\n`)
-                  }
+	                  if (traceData && typeof traceData === 'object' && 'definition' in traceData && (traceData as { definition?: unknown }).definition) {
+	                    allKnowledge.push(traceData)
+	                    process.stdout.write(`[Planner]   ✓ ${entity.name} traced OK (VariableKnowledge)\n`)
+	                  } else {
+	                    process.stdout.write(`[Planner]   ~ ${entity.name} trace returned lookup result (skipped)\n`)
+	                  }
                 } else {
                   process.stdout.write(`[Planner]   ✗ ${entity.name} trace failed\n`)
                 }
@@ -536,11 +632,7 @@ router.post('/', async (req, res) => {
 
               if (allKnowledge.length > 0) {
                 const ctxBuilder = new ContextBuilder()
-                const context = ctxBuilder.build()
-                context.variableKnowledge = allKnowledge[0]
-                if (allKnowledge.length > 1) {
-                  context.multiKnowledge = allKnowledge
-                }
+                const context = ctxBuilder.addVariableKnowledge(allKnowledge).build()
 
                 if (!projectMetadataCache.has(projectPath)) {
                   projectMetadataCache.set(projectPath, detectProjectMetadata(projectPath))
@@ -560,7 +652,7 @@ router.post('/', async (req, res) => {
                 }
 
                 // 构建非流式 LLM 调用函数（fallback）
-                const llmCall: LLMCallFn = async (messages, options) => {
+                const llmCall: LLMCallFn = async (messages) => {
                   return callOllamaForProtocol(messages, model, host)
                 }
 
@@ -601,6 +693,7 @@ router.post('/', async (req, res) => {
                   lastUserMsg.content,
                   templateEntityNames,
                   symbolMapEntries,
+                  questionPlan,
                 )
 
                 const t3 = Date.now()
@@ -751,7 +844,7 @@ router.post('/', async (req, res) => {
  * 视频生成：异步轮询，等到 completed 后返回视频 URL
  */
 router.post('/generate', async (req, res) => {
-  const { type, prompt, model, baseUrl, apiKey, endpoint, n, size, ...extra } = req.body as {
+  const { type, prompt, model, baseUrl, apiKey, endpoint, n, size, ratio, ...extra } = req.body as {
     type?: string
     prompt?: string
     model?: string
@@ -760,6 +853,7 @@ router.post('/generate', async (req, res) => {
     endpoint?: string
     n?: number
     size?: string
+    ratio?: string
     [key: string]: any
   }
 
@@ -773,10 +867,32 @@ router.post('/generate', async (req, res) => {
   console.log(`[Generate] POST ${url} | type: ${type || 'images'} | model: ${model} | prompt: ${prompt.slice(0, 50)}...`)
 
   try {
+    // Agnes 图片使用档位式 size：1K/2K/3K/4K
+    const sizeMap: Record<string, string> = {
+      '1080p': '1K',
+      '2k': '2K',
+      '4k': '4K',
+    }
+    // 视频使用真实像素尺寸（Agnes 必填）
+    const videoSizeMap: Record<string, { width: number; height: number }> = {
+      '1080p': { width: 1920, height: 1080 },
+      '2k': { width: 2048, height: 1080 },
+      '4k': { width: 3840, height: 2160 },
+    }
     const body: Record<string, any> = { prompt, ...extra }
     if (model) body.model = model
     if (n) body.n = n
-    if (size) body.size = size
+    // 视频：传真实像素；图片：传档位式 size
+    if (type === 'videos' && size) {
+      const dims = videoSizeMap[size]
+      if (dims) { body.width = dims.width; body.height = dims.height }
+    } else if (size) {
+      body.size = sizeMap[size] || size
+    }
+    if (ratio) body.ratio = ratio
+    // 视频参数：camelCase → snake_case
+    if (body.numFrames) { body.num_frames = body.numFrames; delete body.numFrames }
+    if (body.frameRate) { body.frame_rate = body.frameRate; delete body.frameRate }
 
     const response = await fetch(url, {
       method: 'POST',
@@ -824,7 +940,7 @@ router.post('/generate', async (req, res) => {
         console.log(`[Generate] Poll ${i + 1}: status=${status}, progress=${progress}%`)
 
         if (status === 'completed') {
-          const videoUrl = pollData.remixed_from_video_id
+          const videoUrl = pollData.url
           if (videoUrl) {
             console.log(`[Generate] Video completed: ${videoUrl}`)
             res.json({ success: true, data: [{ url: videoUrl }] })

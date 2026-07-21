@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import type { Conversation, Message, MessageContent, ContentPart, ActionState } from '@/types'
 import { streamChat } from '@/utils/streamChat'
 import { conversationApi, actionApi } from '@/utils/api'
-import { saveImageToServer, isImageFile, generateMedia, detectImageIntent, detectVideoIntent } from '@/utils/media'
+import { saveImageToServer, saveMediaToServer, saveVideoToServer, getMediaUrl, isImageFile, generateMedia, detectImageIntent, detectVideoIntent } from '@/utils/media'
 import { useModelStore } from './modelStore'
 import { useDraftStore } from './draftStore'
 
@@ -402,6 +402,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }))
 
       try {
+        const genSettings = useDraftStore.getState().genSettings
+        // 视频生成：num_frames 必须 ≤441 且满足 8n+1 规则
+        const frameRate = genSettings.frameRate
+        const rawFrames = (genSettings.duration ?? 5) * frameRate
+        // 对齐到 8n+1 且 ≤441
+        const numFrames = Math.min(441, Math.round(rawFrames / 8) * 8 + 1)
         const results = await generateMedia({
           type: isImageGen ? 'images' : 'videos',
           prompt: content,
@@ -409,13 +415,27 @@ export const useChatStore = create<ChatState>((set, get) => ({
           baseUrl: provider!.baseUrl,
           apiKey: provider!.apiKey || '',
           endpoint,
+          size: genSettings.quality,
+          ratio: genSettings.aspectRatio,
+          numFrames: isVideoGen ? numFrames : undefined,
+          frameRate: isVideoGen ? frameRate : undefined,
         })
 
-        // 构建助手回复
+        // 构建助手回复：保存到本地 ~/.roven/files/images|videos
         let generatedContent = ''
         for (const result of results) {
-          const url = result.url || (result.b64_json ? `data:image/png;base64,${result.b64_json}` : '')
-          if (url) {
+          const url = result.url || ''
+          if (!url) continue
+          try {
+            // 下载远程 URL 并保存到本地 images 或 videos 目录
+            const localPath = await saveMediaToServer({ url })
+            const displayUrl = getMediaUrl(localPath)
+            generatedContent += isImageGen
+              ? `![generated](${displayUrl})\n\n`
+              : `![video](${displayUrl})\n\n`
+          } catch (err) {
+            console.warn('[chatStore] Failed to save media locally, using URL:', err)
+            // 下载失败时降级为线上 URL
             generatedContent += isImageGen
               ? `![generated](${url})\n\n`
               : `![video](${url})\n\n`
@@ -425,7 +445,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
         finalContent = generatedContent || '生成完成，但未返回结果。'
         finalThinking = ''
 
+        // 更新 UI
         set((s) => ({
+          isStreaming: false,
           conversations: s.conversations.map((c) =>
             c.id === currentId
               ? {
@@ -437,9 +459,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
               : c
           ),
         }))
+
+        // 持久化到数据库
+        try {
+          await conversationApi.updateMessage(currentId!, assistantMsg.id, {
+            content: finalContent,
+          })
+        } catch (err) {
+          console.error('[chatStore] Failed to persist generated content:', err)
+        }
       } catch (err: any) {
         finalContent = `⚠️ 生成失败：${err?.message ?? '未知错误'}`
         set((s) => ({
+          isStreaming: false,
           conversations: s.conversations.map((c) =>
             c.id === currentId
               ? {

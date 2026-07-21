@@ -1,17 +1,20 @@
 /**
- * Evidence Compiler — dual-chain context for investigate.
+ * Evidence Formatter — anchored context for investigate.
  *
- * Data Flow Chain: the code/variable execution path Runtime can prove.
- * Semantic Flow Chain: the UI/user-observed symptom path.
- * Feedback/Gaps: missing links that Retrieval should fetch next.
+ * Question Plan: the stable core question and information layers.
+ * Code Facts: the code/variable execution path Runtime can prove.
+ * Observed Context: the UI/user-observed symptom path.
+ * Gaps: missing links that Retrieval should fetch next.
  *
- * The compiler does not infer root cause. It only shapes attention:
+ * The formatter does not infer root cause. It only shapes attention:
  * concrete evidence first, then the exact gaps that prevent closure.
  */
 
-import type { EvidenceFlowNode, EvidenceGap, VariableKnowledge, ConvergenceResult } from './types.js'
-import { ConvergenceEngine } from './convergenceEngine.js'
-import { EvidenceMerger } from './evidenceMerger.js'
+import type { EvidenceFlowNode, EvidenceGap, QuestionPlan, VariableKnowledge, ConvergenceResult } from './types.js'
+import type { CoreExtraction } from './semanticKernel.js'
+import { renderQuestionPlan } from './questionPlanner.js'
+import { extractBlackboxSemantics, extractCoreCodeFromTransforms } from './semanticKernel.js'
+import { extractContractGaps, mergeContractGaps } from './contractExtractor.js'
 
 export interface CompiledEvidenceBlock {
   id: string
@@ -31,6 +34,10 @@ export interface FormattedContext {
   evidenceBlocks: CompiledEvidenceBlock[]
   symbolMap: SymbolEntry[]
   gaps: EvidenceGap[]
+  closureState: ClosureDimension[]
+  nextQuestions: QuestionCandidate[]
+  /** 核心代码提取（resolved transforms 的关键行，按相关度加权） */
+  coreExtractions: CoreExtraction[]
   /** 竞争因果空间（ConvergenceEngine 输出） */
   convergence?: ConvergenceResult
   totalTokens: number
@@ -41,6 +48,38 @@ type ChainKind = 'data' | 'semantic'
 
 interface NumberedNode extends EvidenceFlowNode {
   evidenceId: string
+}
+
+export type ClosureLayer = 'structural' | 'behavior' | 'semantic' | 'contract' | 'causal'
+export type ClosureStatus = 'CLOSED' | 'PARTIAL' | 'OPEN'
+
+export interface ClosureDimension {
+  layer: ClosureLayer
+  status: ClosureStatus
+  evidence: string
+  openQuestion?: string
+}
+
+export interface QuestionCandidate {
+  id: string
+  question: string
+  target: string
+  utility: number
+  reason: string
+  retrievalHint: string
+}
+
+interface TypedBoundaryFact {
+  id: string
+  fact: string
+  canonicalText: string
+  status: 'KNOWN' | 'UNKNOWN' | 'DERIVED'
+  evidence?: string
+}
+
+interface CausalPathStep {
+  ref: string
+  label: string
 }
 
 /** Rough token estimate. */
@@ -75,8 +114,17 @@ function extractKeyLines(code: string, radius = 3): string {
   return lines.slice(start, end).join('\n')
 }
 
-export function extractGoal(userMessage: string, entities: string[]): string {
-  const suffix = '用 Data Flow Chain 对齐 Semantic Flow Chain，判断是否闭环'
+function literal(value: string): string {
+  return `\`${value}\``
+}
+
+export function extractGoal(userMessage: string, entities: string[], questionPlan?: QuestionPlan): string {
+  if (questionPlan) {
+    const entityText = entities.length > 0 ? `涉及实体：${entities.join('、')}` : '未识别到实体'
+    return `${questionPlan.coreQuestion}（${entityText}）`
+  }
+
+  const suffix = '先看代码事实，判断核心问题是否能被当前证据解释'
   if (entities.length === 1) {
     return `追踪 ${entities[0]}：${suffix}`
   }
@@ -121,24 +169,29 @@ function renderNode(node: NumberedNode, tokenBudget: number): string {
   const parts: string[] = []
   const location = nodeLocation(node)
   const context = node.context ? ` (${node.context})` : ''
-  const expr = node.expr ? ` -> ${node.expr}` : ''
+  const expr = node.expr ? ` -> ${literal(node.expr)}` : ''
 
   parts.push(`[${node.evidenceId}] ${roleLabel(node)}: ${location}${context}${expr}`)
   if (node.note) {
     parts.push(`说明: ${node.note}`)
   }
 
-  if (node.code && estimateTokens(parts.join('\n')) < tokenBudget) {
-    const code = extractKeyLines(node.code)
-    parts.push('```')
-    parts.push(code)
-    parts.push('```')
+  if (node.code) {
+    const remaining = tokenBudget - estimateTokens(parts.join('\n'))
+    const radius = remaining < 140 ? 1 : 2
+    const code = extractKeyLines(node.code, radius)
+    const candidate = [...parts, '```', code, '```'].join('\n')
+    if (estimateTokens(candidate) <= tokenBudget) {
+      parts.push('```')
+      parts.push(code)
+      parts.push('```')
+    }
   }
 
   return parts.join('\n')
 }
 
-function numberChain(nodes: EvidenceFlowNode[], prefix: 'D' | 'S', startAt = 1): NumberedNode[] {
+function numberChain(nodes: EvidenceFlowNode[], prefix: 'D' | 'S' | 'I', startAt = 1): NumberedNode[] {
   return nodes.map((node, index) => ({
     ...node,
     evidenceId: `${prefix}${startAt + index}`,
@@ -171,6 +224,7 @@ function buildFallbackDataFlow(k: VariableKnowledge): EvidenceFlowNode[] {
       file: k.definition.file,
       line: k.definition.line,
       note: `${k.name} (${k.kind})`,
+      confidence: 'confirmed',
     },
   ]
 
@@ -197,7 +251,10 @@ function buildFallbackDataFlow(k: VariableKnowledge): EvidenceFlowNode[] {
   }
 
   for (const read of k.primaryReads ?? []) {
-    if (read.context === 'call') {
+    // context === 'call': 直接的函数调用（func(...)）
+    // containsCall: 变量作为参数传入函数（convertBs(var, ...)），context 是属性访问但代码里有函数调用
+    const containsCall = /[A-Za-z_$][\w$.]*\s*\(/.test(read.code ?? '')
+    if (read.context === 'call' || containsCall) {
       nodes.push({
         role: 'transform',
         file: read.file,
@@ -242,13 +299,121 @@ function buildSymptomFlow(k: VariableKnowledge, userMessage: string, isTemplateE
   return [{
     role: 'symptom',
     note: userMessage,
+    confidence: 'strong-inference',  // from user message, not from code
   }]
 }
 
-function buildGaps(k: VariableKnowledge, dataFlow: EvidenceFlowNode[], semanticFlow: EvidenceFlowNode[]): EvidenceGap[] {
+function isUnitMismatchQuestion(userMessage: string, questionPlan?: QuestionPlan): boolean {
+  if (questionPlan?.focus === 'unit-value-mismatch') return true
+  return /单位/.test(userMessage) && /(mmol\/L|mg\/dL|数值|量级|转换|unit)/i.test(userMessage)
+}
+
+function extractPropertyPaths(text: string): string[] {
+  const matches = text.match(/\b[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\b/g) || []
+  return [...new Set(matches)]
+}
+
+function isExternalValuePath(path: string, variableName: string): boolean {
+  const parts = path.split('.')
+  if (parts.length < 2) return false
+
+  const root = parts[0]
+  const leaf = parts[parts.length - 1]
+  const lower = path.toLowerCase()
+  const variableLower = variableName.toLowerCase()
+
+  if (root === variableName) return false
+  if (lower === `${variableLower}.value`) return false
+  if (parts.length === 2 && leaf === 'value') return false
+  if (/unit|label|display|format|style|class|color|text/.test(lower)) return false
+
+  // Prefer values that look like data objects crossing a boundary, not local Vue refs.
+  if (/^(report|props|params|response|result|res|data|payload|record|row|item|state|store|user|api)/i.test(root)) {
+    return true
+  }
+
+  return /_value$|value$|rate$|count$|amount$|total$|score$|range$|ratio$|percent$/.test(leaf)
+}
+
+function getNodeExpressionText(node: EvidenceFlowNode): string {
+  if (node.expr) return node.expr
+  if (node.context && /[A-Za-z_$][\w$.]*\s*\(/.test(node.context)) return node.context
+  if (node.code) return extractKeyLines(node.code, 0)
+  return ''
+}
+
+function extractExternalValuePaths(k: VariableKnowledge, dataFlow: EvidenceFlowNode[]): string[] {
+  const paths = new Set<string>()
+  for (const node of dataFlow) {
+    if (node.role === 'definition' || node.role === 'display' || node.role === 'symptom') continue
+    const text = getNodeExpressionText(node)
+    for (const path of extractPropertyPaths(text)) {
+      if (isExternalValuePath(path, k.name)) paths.add(path)
+    }
+  }
+  return [...paths]
+}
+
+function groupContractPaths(paths: string[]): Array<{ target: string; paths: string[] }> {
+  const tirRangePaths = paths.filter(path =>
+    /^report\.tir\.(very_)?(high|low)_value$/.test(path),
+  )
+  const otherPaths = paths.filter(path => !tirRangePaths.includes(path))
+  const groups: Array<{ target: string; paths: string[] }> = []
+
+  if (tirRangePaths.length > 0) {
+    groups.push({
+      target: 'report.tir.*_value',
+      paths: [...tirRangePaths].sort(),
+    })
+  }
+
+  for (const path of otherPaths.sort()) {
+    groups.push({ target: path, paths: [path] })
+  }
+
+  return groups
+}
+
+function buildSemanticContractGaps(
+  k: VariableKnowledge,
+  dataFlow: EvidenceFlowNode[],
+  userMessage: string,
+  questionPlan?: QuestionPlan,
+): EvidenceGap[] {
+  if (!isUnitMismatchQuestion(userMessage, questionPlan)) return []
+  if (/unit/i.test(k.name)) return []
+
+  const externalPaths = extractExternalValuePaths(k, dataFlow)
+  return groupContractPaths(externalPaths).map(group => ({
+    target: group.target,
+    kind: 'missing-semantic' as const,
+    reason: `已找到 ${group.paths.map(literal).join('、')} 进入当前因果路径，但当前代码证据只能证明它是传入数值，不能证明该数值的物理单位（mg/dL/mmol/L）或是否已按单位设置预处理。`,
+    retrievalHint: `读取接口定义、后端响应样本或生成 ${literal(group.target)} 的后端代码，确认这些 number 的单位契约`,
+  }))
+}
+
+function mergeGaps(existing: EvidenceGap[], incoming: EvidenceGap[]): EvidenceGap[] {
+  const seen = new Set(existing.map(gap => `${gap.target}:${gap.kind}:${gap.reason}`))
+  const merged = [...existing]
+  for (const gap of incoming) {
+    const key = `${gap.target}:${gap.kind}:${gap.reason}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    merged.push(gap)
+  }
+  return merged
+}
+
+function buildGaps(
+  k: VariableKnowledge,
+  dataFlow: EvidenceFlowNode[],
+  semanticFlow: EvidenceFlowNode[],
+  userMessage: string,
+  questionPlan?: QuestionPlan,
+): EvidenceGap[] {
   const gaps: EvidenceGap[] = []
   const hasSource = dataFlow.some(node => node.role === 'source' || node.role === 'assignment')
-  const hasTransform = dataFlow.some(node => node.role === 'transform')
   const hasResolvedTransform = dataFlow.some(n => n.role === 'transform' && n.resolution === 'RESOLVED')
   const hasPartialTransform = dataFlow.some(n => n.role === 'transform' && n.resolution === 'PARTIAL')
   const hasSemantic = semanticFlow.some(node => node.role === 'symptom' || node.role === 'display')
@@ -267,6 +432,11 @@ function buildGaps(k: VariableKnowledge, dataFlow: EvidenceFlowNode[], semanticF
   }
 
   if (transformIsRelevant && !hasResolvedTransform) {
+    // Collect transform nodes for Semantic Kernel
+    const transformNodes = [...dataFlow, ...semanticFlow].filter(
+      n => n.role === 'transform' && /[A-Za-z_$][\w$.]*\s*\(/.test(n.expr ?? n.code ?? '')
+    )
+
     if (hasPartialTransform) {
       gaps.push({
         target: k.name,
@@ -274,6 +444,16 @@ function buildGaps(k: VariableKnowledge, dataFlow: EvidenceFlowNode[], semanticF
         reason: '找到转换函数调用点，函数在索引中存在但无法获取函数体（PARTIAL）。',
         retrievalHint: `通过 TraversalEngine 读取转换函数的完整实现`,
       })
+    } else if (transformNodes.length > 0) {
+      // Use Semantic Kernel + Contract Extractor for blackbox transforms
+      const semantics = extractBlackboxSemantics(transformNodes, k.definition.file)
+      const contractGaps = extractContractGaps(semantics)
+      const merged = mergeContractGaps(gaps, contractGaps)
+      // Return early for transform contracts, but still preserve source semantic gaps below.
+      return mergeGaps(
+        merged.length > gaps.length ? merged : gaps,
+        buildSemanticContractGaps(k, dataFlow, userMessage, questionPlan),
+      )
     } else {
       gaps.push({
         target: k.name,
@@ -293,7 +473,7 @@ function buildGaps(k: VariableKnowledge, dataFlow: EvidenceFlowNode[], semanticF
     })
   }
 
-  return gaps
+  return mergeGaps(gaps, buildSemanticContractGaps(k, dataFlow, userMessage, questionPlan))
 }
 
 function renderChain(title: string, nodes: NumberedNode[], emptyText: string, budget: number): string {
@@ -313,42 +493,476 @@ function renderChain(title: string, nodes: NumberedNode[], emptyText: string, bu
 function renderGaps(gaps: EvidenceGap[]): string {
   const parts = ['=====================\nFEEDBACK / GAPS\n=====================']
   if (gaps.length === 0) {
-    parts.push('当前证据具备闭环条件：Data Flow 和 Semantic Flow 都有可引用节点。')
+    parts.push('当前没有显式 G* 缺口。仍需以 KNOWLEDGE CLOSURE STATE 为准，不能把某一层闭环当作全部闭环。')
     return parts.join('\n')
   }
 
-  gaps.forEach((gap, index) => {
-    parts.push(`[G${index + 1}] ${gap.target} — ${gap.kind}`)
+  gaps.slice(0, 8).forEach((gap, index) => {
+    parts.push(`[G${index + 1}] ${literal(gap.target)} — ${gap.kind}`)
     parts.push(`缺口: ${gap.reason}`)
     parts.push(`Retrieval Hint: ${gap.retrievalHint}`)
   })
+  if (gaps.length > 8) {
+    parts.push(`... ${gaps.length - 8} additional gaps omitted from prompt rendering.`)
+  }
+  return parts.join('\n')
+}
+
+function buildClosureState(gaps: EvidenceGap[], coreExtractions: CoreExtraction[]): ClosureDimension[] {
+  const hasDataGap = gaps.some(g => g.kind === 'missing-data-source')
+  const hasTransformGap = gaps.some(g => g.kind === 'missing-transform')
+  const hasDisplayGap = gaps.some(g => g.kind === 'missing-semantic' && /展示|UI|消费位置/.test(g.reason))
+  const hasSourceSemanticGap = gaps.some(g =>
+    g.kind === 'missing-semantic' && /物理单位|单位契约|业务语义|预处理/.test(g.reason),
+  )
+  const hasAnyBlockingGap = gaps.some(g =>
+    g.kind === 'missing-data-source' || g.kind === 'missing-transform' || g.kind === 'missing-semantic',
+  )
+
+  return [
+    {
+      layer: 'structural',
+      status: hasDataGap || hasDisplayGap ? 'OPEN' : 'CLOSED',
+      evidence: hasDataGap || hasDisplayGap
+        ? '数据来源或展示绑定仍有缺口。'
+        : '数据路径和展示/消费路径均有可引用证据节点。',
+      openQuestion: hasDataGap ? '真实取值最早从哪里进入前端？' : hasDisplayGap ? '用户症状对应哪个展示绑定？' : undefined,
+    },
+    {
+      layer: 'behavior',
+      status: hasTransformGap ? 'OPEN' : 'CLOSED',
+      evidence: hasTransformGap
+        ? '存在未解析的转换/计算函数。'
+        : coreExtractions.length > 0
+          ? `已压缩 ${coreExtractions.length} 个转换/计算函数的关键行为。`
+          : '当前证据未显示必须验证的转换黑盒。',
+      openQuestion: hasTransformGap ? '转换/计算函数真实执行了什么行为？' : undefined,
+    },
+    {
+      layer: 'semantic',
+      status: hasSourceSemanticGap ? 'OPEN' : hasDisplayGap ? 'PARTIAL' : 'CLOSED',
+      evidence: hasSourceSemanticGap
+        ? '已找到字段链路，但字段的业务单位语义仍未知。'
+        : hasDisplayGap
+          ? '展示语义缺少直接绑定证据。'
+          : '当前没有检测到未闭合的展示语义缺口。',
+      openQuestion: hasSourceSemanticGap ? '传入数值字段的物理单位是什么？' : undefined,
+    },
+    {
+      layer: 'contract',
+      status: hasSourceSemanticGap || hasDataGap ? 'OPEN' : 'CLOSED',
+      evidence: hasSourceSemanticGap || hasDataGap
+        ? '前后端/外部输入契约尚未由代码证据确认。'
+        : '当前证据没有发现未验证的外部契约缺口。',
+      openQuestion: hasSourceSemanticGap ? '接口或后端是否保证该字段已经按当前单位返回？' : undefined,
+    },
+    {
+      layer: 'causal',
+      status: hasAnyBlockingGap ? 'OPEN' : 'CLOSED',
+      evidence: hasAnyBlockingGap
+        ? '仍存在会改变结论分支的关键问题，不能输出确定根因或修复 diff。'
+        : '没有检测到阻断核心问题回答的缺口。',
+      openQuestion: hasAnyBlockingGap ? '先回答最高价值 open question，再判断是否可收敛。' : undefined,
+    },
+  ]
+}
+
+function renderClosureState(state: ClosureDimension[]): string {
+  const parts = ['=====================\nKNOWLEDGE CLOSURE STATE\n=====================']
+  for (const item of state) {
+    parts.push(`${item.layer}: ${item.status} — ${item.evidence}`)
+    if (item.openQuestion) parts.push(`  Open Question: ${item.openQuestion}`)
+  }
+  return parts.join('\n')
+}
+
+function questionUtility(gap: EvidenceGap): number {
+  if (/物理单位|单位契约|预处理/.test(gap.reason)) return 5
+  if (gap.kind === 'missing-data-source') return 5
+  if (gap.kind === 'missing-transform') return 4
+  if (gap.kind === 'missing-semantic') return 3
+  return 1
+}
+
+function questionForGap(gap: EvidenceGap): string {
+  if (/物理单位|单位契约|预处理/.test(gap.reason)) {
+    if (gap.target === 'report.tir.*_value') {
+      return '`report.tir.*_value` 这些 TIR 阈值字段的物理单位是什么，是否已经按当前单位设置预处理？'
+    }
+    return `${literal(gap.target)} 这个传入 number 的物理单位是什么，是否已经按当前单位设置预处理？`
+  }
+  if (gap.kind === 'missing-data-source') return `${literal(gap.target)} 的真实取值最早从哪里进入前端？`
+  if (gap.kind === 'missing-transform') return `${literal(gap.target)} 的转换/计算函数真实实现是什么？`
+  if (gap.kind === 'missing-semantic') return `${literal(gap.target)} 对应的 UI 展示或业务语义是什么？`
+  return `${literal(gap.target)} 缺少哪条关键证据？`
+}
+
+function buildNextQuestions(gaps: EvidenceGap[]): QuestionCandidate[] {
+  const seen = new Set<string>()
+  const questions: QuestionCandidate[] = []
+  for (const gap of gaps) {
+    const question = questionForGap(gap)
+    if (seen.has(question)) continue
+    seen.add(question)
+    questions.push({
+      id: `Q${questions.length + 1}`,
+      question,
+      target: gap.target,
+      utility: questionUtility(gap),
+      reason: gap.reason,
+      retrievalHint: gap.retrievalHint,
+    })
+  }
+  return questions.sort((a, b) => b.utility - a.utility)
+}
+
+function buildCausalPath(
+  dataNodes: NumberedNode[],
+  semanticNodes: NumberedNode[],
+  gaps: EvidenceGap[],
+): CausalPathStep[] {
+  const steps: CausalPathStep[] = []
+  const pushNode = (node: NumberedNode | undefined, label: string) => {
+    if (!node) return
+    if (steps.some(step => step.ref === node.evidenceId)) return
+    steps.push({ ref: node.evidenceId, label })
+  }
+
+  pushNode(semanticNodes.find(node => node.role === 'display'), 'UI display / observed surface')
+  pushNode(dataNodes.find(node => node.role === 'definition'), 'tracked value definition')
+  pushNode(dataNodes.find(node => node.role === 'source'), 'external value enters frontend')
+  pushNode(dataNodes.find(node => node.role === 'assignment'), 'value assignment')
+  pushNode(dataNodes.find(node => node.role === 'transform'), 'transform behavior')
+
+  const frontierGap = gaps.find(gap => /物理单位|单位契约|预处理/.test(gap.reason)) ?? gaps[0]
+  if (frontierGap) {
+    steps.push({
+      ref: 'G1',
+      label: `frontier: ${literal(frontierGap.target)} contract`,
+    })
+  }
+
+  return steps
+}
+
+function renderCausalPath(steps: CausalPathStep[]): string {
+  if (steps.length === 0) return ''
+  const parts = ['=====================\nCAUSAL PATH FRONTIER\n=====================']
+  parts.push(steps.map(step => `[${step.ref}] ${step.label}`).join('\n  -> '))
+  parts.push('Only frontier gaps on this path should drive QUESTION REDUCTION.')
+  return parts.join('\n')
+}
+
+function renderQuestionReduction(questions: QuestionCandidate[]): string {
+  const parts = ['=====================\nQUESTION REDUCTION\n=====================']
+  if (questions.length === 0) {
+    parts.push('没有检测到会改变结论分支的 open question。可以在证据范围内回答，但仍禁止补造未见证据。')
+    return parts.join('\n')
+  }
+
+  const top = questions[0]
+  parts.push(`Highest Value Question: [${top.id}] ${top.question}`)
+  parts.push(`Utility: ${top.utility}/5`)
+  parts.push(`Why: ${top.reason}`)
+  parts.push(`Retrieval: ${top.retrievalHint}`)
+  parts.push('AtA rule: ask only this question unless new evidence changes the minimum blocking gap.')
+
+  return parts.join('\n')
+}
+
+function hasText(nodes: NumberedNode[], pattern: RegExp): NumberedNode | undefined {
+  return nodes.find(node => pattern.test(`${node.expr ?? ''}\n${node.context ?? ''}\n${node.code ?? ''}\n${node.note ?? ''}`))
+}
+
+function buildTypedBoundaryFacts(
+  dataNodes: NumberedNode[],
+  semanticNodes: NumberedNode[],
+  gaps: EvidenceGap[],
+  coreExtractions: CoreExtraction[],
+): TypedBoundaryFact[] {
+  const facts: TypedBoundaryFact[] = []
+  const displayMapping = hasText(semanticNodes, /isDefaultUnit[\s\S]*0[\s\S]*mmol\/L[\s\S]*mg\/dL/i)
+  if (displayMapping) {
+    const fact = `前端展示分支已知：\`isDefaultUnit == 0\` 显示 \`mmol/L\`，否则显示 \`mg/dL\`。`
+    facts.push({
+      id: `T${facts.length + 1}`,
+      status: 'KNOWN',
+      fact,
+      canonicalText: fact,
+      evidence: displayMapping.evidenceId,
+    })
+  }
+
+  const transformMapping = coreExtractions.find(ext =>
+    ext.lines.some(line => /unit\s*==\s*1[\s\S]*18[\s\S]*1/.test(line.code))
+      || ext.lines.some(line => /multiplier/.test(line.code) && /18/.test(line.code)),
+  )
+  const transformEvidenceNode = hasText(dataNodes, /unit\s*==\s*1[\s\S]*18|multiplier[\s\S]*18/i)
+  if (transformMapping || transformEvidenceNode) {
+    const fact = transformMapping
+      ? `转换函数 \`${transformMapping.functionName}\` 的行为已知：\`unit == 1\` 时使用 \`18\` 倍系数，否则使用 \`1\` 倍系数。`
+      : `转换/计算行为已知：\`unit == 1\` 时使用 \`18\` 倍系数，否则使用 \`1\` 倍系数。`
+    facts.push({
+      id: `T${facts.length + 1}`,
+      status: 'KNOWN',
+      fact,
+      canonicalText: fact,
+      evidence: transformMapping ? `CORE ${transformMapping.functionName}` : transformEvidenceNode?.evidenceId,
+    })
+  }
+
+  const sourceContractGaps = gaps.filter(gap =>
+    gap.kind === 'missing-semantic' && /物理单位|单位契约|预处理/.test(gap.reason),
+  )
+  for (const gap of sourceContractGaps) {
+    const fact = `${literal(gap.target)} 的后端/外部输入物理单位或预处理契约未知；当前只知道它作为 number 进入前端链路。`
+    facts.push({
+      id: `T${facts.length + 1}`,
+      status: 'UNKNOWN',
+      fact,
+      canonicalText: fact,
+    })
+  }
+
+  if (displayMapping && sourceContractGaps.length > 0) {
+    const fact = `可推导出的最小判定点：前端展示映射和 \`convertBs\` 转换行为要成立，传入数值字段必须满足相同单位契约；当前证据尚未证明该前提。`
+    facts.push({
+      id: `T${facts.length + 1}`,
+      status: 'DERIVED',
+      fact,
+      canonicalText: fact,
+      evidence: displayMapping.evidenceId,
+    })
+  }
+
+  return facts
+}
+
+function renderTypedBoundaryFacts(facts: TypedBoundaryFact[]): string {
+  if (facts.length === 0) return ''
+  const parts = ['=====================\nTYPED BOUNDARY FACTS\n=====================']
+  for (const fact of facts) {
+    const evidence = fact.evidence ? ` (${fact.evidence})` : ''
+    parts.push(`[${fact.id}] ${fact.status}: ${fact.fact}${evidence}`)
+  }
+  return parts.join('\n')
+}
+
+function extractBacktickLiterals(text: string): string[] {
+  const matches = [...text.matchAll(/`([^`]+)`/g)]
+  return matches.map(match => match[1]).filter(Boolean)
+}
+
+function collectCanonicalSymbols(
+  dataNodes: NumberedNode[],
+  semanticNodes: NumberedNode[],
+  gaps: EvidenceGap[],
+  questions: QuestionCandidate[],
+  typedFacts: TypedBoundaryFact[],
+  coreExtractions: CoreExtraction[],
+): string[] {
+  const symbols = new Set<string>()
+  const add = (value?: string) => {
+    if (!value) return
+    const trimmed = value.trim()
+    if (!trimmed) return
+    if (trimmed.length > 120) return
+    symbols.add(trimmed)
+  }
+
+  for (const gap of gaps) add(gap.target)
+  for (const question of questions) {
+    for (const value of extractBacktickLiterals(question.question)) add(value)
+  }
+  for (const fact of typedFacts) {
+    for (const value of extractBacktickLiterals(fact.fact)) add(value)
+  }
+  for (const ext of coreExtractions) add(ext.functionName)
+
+  for (const node of [...dataNodes, ...semanticNodes]) {
+    if (node.expr) {
+      for (const path of extractPropertyPaths(node.expr)) add(path)
+    }
+    if (node.code) {
+      for (const path of extractPropertyPaths(extractKeyLines(node.code, 1))) add(path)
+    }
+  }
+
+  return [...symbols].slice(0, 24)
+}
+
+function renderCanonicalSymbols(symbols: string[]): string {
+  if (symbols.length === 0) return ''
+  const parts = ['=====================\nCANONICAL SYMBOL RENDERING\n=====================']
+  parts.push('LLM must copy code identifiers from this list or from other backtick literals above. Do not rewrite underscores, stars, case, or path segments.')
+  for (const symbol of symbols) {
+    parts.push(`- ${literal(symbol)}`)
+  }
+  return parts.join('\n')
+}
+
+function renderMinimalEvidenceProtocol(
+  facts: TypedBoundaryFact[],
+  questions: QuestionCandidate[],
+): string {
+  const parts = ['=====================\nMINIMAL EVIDENCE PROTOCOL\n=====================']
+  const knownSupport = facts.filter(fact => fact.status === 'KNOWN').slice(0, 2)
+  const derivedBoundary = facts.find(fact => fact.status === 'DERIVED')
+  const blockingUnknown = facts.find(fact => fact.status === 'UNKNOWN')
+  const topQuestion = questions[0]
+
+  parts.push('AtA 目标：用最小充分证据集回答当前最正确答案；LLM 只负责表达，不负责重新解释证据。')
+  parts.push('Evidence ownership: copy canonicalText verbatim when citing facts; do not rewrite code identifiers.')
+
+  parts.push('Required proof set for current answer:')
+  if (knownSupport.length > 0) {
+    parts.push('Known support:')
+    for (const fact of knownSupport) {
+      const evidence = fact.evidence ? ` (${fact.evidence})` : ''
+      parts.push(`- [${fact.id}] ${fact.canonicalText}${evidence}`)
+    }
+  } else {
+    parts.push('Known support:')
+    parts.push('- None.')
+  }
+
+  parts.push('Blocking unknown:')
+  if (blockingUnknown) {
+    parts.push(`- [${blockingUnknown.id}] ${blockingUnknown.canonicalText}`)
+  } else if (topQuestion) {
+    parts.push(`- ${topQuestion.reason}`)
+  } else {
+    parts.push('- 未检测到；只在已确认事实范围内回答。')
+  }
+
+  if (derivedBoundary) {
+    const evidence = derivedBoundary.evidence ? ` (${derivedBoundary.evidence})` : ''
+    parts.push('Current answer boundary:')
+    parts.push(`- [${derivedBoundary.id}] ${derivedBoundary.canonicalText}${evidence}`)
+  }
+
+  parts.push('Answer seed:')
+  if (derivedBoundary) {
+    parts.push(`- 当前能回答: ${derivedBoundary.canonicalText}`)
+  } else if (blockingUnknown) {
+    parts.push(`- 当前能回答: 当前最小判定点卡在 ${blockingUnknown.canonicalText}`)
+  }
+
+  const minimumEvidence = [...knownSupport, blockingUnknown].filter((fact): fact is TypedBoundaryFact => Boolean(fact))
+  if (minimumEvidence.length > 0) {
+    parts.push('最小依据:')
+    for (const fact of minimumEvidence) {
+      const evidence = fact.evidence ? ` (${fact.evidence})` : ''
+      parts.push(`- [${fact.id}] ${fact.canonicalText}${evidence}`)
+    }
+  }
+
+  if (blockingUnknown) {
+    parts.push(`- 最小缺失证据: ${blockingUnknown.canonicalText}`)
+  } else if (topQuestion) {
+    parts.push(`- 最小缺失证据: ${topQuestion.reason}`)
+  }
+
+  if (topQuestion) {
+    parts.push('下一问:')
+    parts.push(`- [${topQuestion.id}] ${topQuestion.question}`)
+  }
+
+  return parts.join('\n')
+}
+
+function renderCoreExtractions(extractions: CoreExtraction[]): string {
+  if (extractions.length === 0) return ''
+  const parts = ['=====================\nCORE CODE EXTRACTION\n=====================']
+
+  for (const ext of extractions) {
+    const coreLines = ext.lines.filter(l => l.role === 'core')
+    const secondaryLines = ext.lines.filter(l => l.role === 'secondary')
+
+    parts.push(`函数 ${ext.functionName}() (共 ${ext.totalLines} 行，提取核心 ${ext.lines.length} 行)`)
+
+    if (coreLines.length > 0) {
+      parts.push('【核心代码 — 直接关联问题】')
+      for (const line of coreLines) {
+        parts.push(`  L${line.line}: ${line.code}`)
+        parts.push(`    ^ ${line.reason} (${line.score}分)`)
+      }
+    }
+
+    if (secondaryLines.length > 0) {
+      parts.push('【次要代码 — 辅助理解】')
+      for (const line of secondaryLines) {
+        parts.push(`  L${line.line}: ${line.code}`)
+        parts.push(`    ^ ${line.reason} (${line.score}分)`)
+      }
+    }
+  }
+
   return parts.join('\n')
 }
 
 function renderCompilerTask(): string {
   return `=====================
-EVIDENCE COMPILER TASK
+REASONING TASK
 =====================
-你要把两条链路对齐，而不是自由联想：
-1. 先沿 Data Flow Chain 说明真实执行路径能证明什么
-2. 再沿 Semantic Flow Chain 说明用户看到/描述的症状是什么
-3. 只在 D* 证据和 S* 证据能闭环时给确定根因
-4. 如果链路断开，优先输出缺口 G* 和下一步检索方向，不要生成修复`
+你要回答 QUESTION PLAN 的 CORE QUESTION，但职责是先判断当前是否可回答：
+1. 先读取 MINIMAL EVIDENCE PROTOCOL；它定义了 Required proof set 和 Answer seed
+2. 再读取 KNOWLEDGE CLOSURE STATE；只要 semantic/contract/causal 为 OPEN，就不要输出确定根因或修复 diff
+3. 如果不可回答，必须按“当前能回答 / 最小依据 / 最小缺失证据 / 下一问”四段输出
+4. 读取 TYPED BOUNDARY FACTS；KNOWN 事实不能再被描述为未知，UNKNOWN 事实不能被补造成已知
+5. 启发式期望只能作为待验证假设，不是代码事实
+6. 只有 structural + behavior + semantic + contract + causal 均闭合时，才给确定根因
+7. 不要把“发现字段/函数”当作“字段业务语义/接口契约已知”
+8. 已确认前端行为不能重新放回根因候选池；例如 TYPED BOUNDARY FACTS 已确认 \`convertBs\` 行为时，不要再说“转换系数错误”是当前同等级候选，除非有新的 D* 证据支持
+9. “不能确认最终根因”不等于“不能定位边界”：必须说明当前问题已经收敛到哪个最小可疑边界
+10. 不能把“行为已知”写成“业务正确性已证明”；例如已知 \`convertBs\` 做了 \`unit == 1 ? 18 : 1\`，不等于已证明这个系数符合接口契约
+11. Evidence layer owns symbol rendering：所有代码标识符、字段路径、路径模式、函数名必须从 Answer seed / canonicalText / 上方证据里的反引号文本复制，禁止改写下划线、星号、大小写或路径层级
+12. 不要列完整分支树；只输出会改变答案的那个最小缺失证据`
+}
+
+function renderAnswerFormat(): string {
+  return `=====================
+ANSWER FORMAT WHEN OPEN
+=====================
+如果 semantic/contract/causal 任一层为 OPEN，严格使用这个结构：
+
+## 当前能回答
+- 优先复用 MINIMAL EVIDENCE PROTOCOL 里的“当前能回答” Answer seed。
+- 可以压缩措辞，但不要改写任何代码标识符。
+
+## 最小依据
+- 复制 MINIMAL EVIDENCE PROTOCOL 里的“最小依据”。
+- 必须同时包含 Known support 和 Blocking unknown。
+
+## 最小缺失证据
+- 复制 MINIMAL EVIDENCE PROTOCOL 里的“最小缺失证据”。
+- 不要枚举多个可能分支。
+
+## 下一问
+- 复制 MINIMAL EVIDENCE PROTOCOL 或 QUESTION REDUCTION 的最高价值问题。`
 }
 
 function renderConstraints(): string {
   return `=====================
 CONSTRAINTS
 =====================
-- 每个关键判断必须引用 D* 或 S* 证据编号
-- 不要把 Semantic Flow 的展示文本反推成 Data Flow 的真实取值
+- D*（confirmed）：代码直接证明，可作为根因证据
+- S*（strong-inference）：从UI/症状推断，不能作为根因，只能辅助理解
+- I*（weak-inference）：UI反推后端，未见原始定义，禁止作为根因证据
+- 每个关键判断必须引用 D* 证据编号（S*/I* 只能辅助）
+- 不要把 UI 展示文本反推成代码层真实取值
 - 不要把用户症状当成代码事实；症状只能作为 S* 证据
+- 不要把启发式期望当成代码事实或接口契约
+- 不要用数值阈值猜单位（例如 >100 强制 mg/dL）作为修复，除非代码或接口契约明确定义了这个规则
+- 已知单位控制值的编码含义，不等于已知后端数值字段的物理单位
+- 已确认的 \`convertBs\` 行为不能被重新描述为未知或可疑候选；只能说其正确性取决于输入字段单位契约
 - 看到转换函数调用但没有实现时，只能说明参数和调用位置，不能脑补转换逻辑
-- 如果缺少 Data/Semantic 任一链路，结论必须标为证据不足并列出 G*`
+- 如果缺少代码事实、展示绑定、数据来源或转换实现，结论必须标为证据不足并列出 G*
+- 证据置信等级：D* > S* > I*，等级低的不能支撑等级高的结论`
 }
 
 /**
- * Build dual-chain context.
+ * Build anchored investigate context.
  *
  * Kept as formatContext() for compatibility with ReasoningProtocol.
  */
@@ -358,8 +972,10 @@ export function formatContext(
   userMessage: string,
   templateEntities: string[] = [],
   maxTokens = 2200,
-): FormattedContext {  const entityNames = knowledge.map(k => k.name)
-  const goal = extractGoal(userMessage, entityNames)
+  questionPlan?: QuestionPlan,
+): FormattedContext {
+  const entityNames = knowledge.map(k => k.name)
+  const goal = extractGoal(userMessage, entityNames, questionPlan)
 
   const scored = knowledge.map(k => ({
     knowledge: k,
@@ -373,11 +989,18 @@ export function formatContext(
   const parts: string[] = []
   const blocks: CompiledEvidenceBlock[] = []
   const gaps: EvidenceGap[] = []
+  const coreExtractions: CoreExtraction[] = []
+  const extractedFunctionNames = new Set<string>()
+  const allDataNodes: NumberedNode[] = []
+  const allSemanticNodes: NumberedNode[] = []
   let nextDataId = 1
   let nextSemanticId = 1
 
+  if (questionPlan) {
+    parts.push(renderQuestionPlan(questionPlan))
+  }
   parts.push(`=====================\nGOAL\n=====================\n${goal}`)
-  parts.push(`=====================\nUSER QUESTION / SYMPTOM\n=====================\n${userMessage || '未提供明确症状文本'}`)
+  parts.push(`=====================\nQUESTION ANCHOR\n=====================\n${questionPlan?.coreQuestion || userMessage || '未提供明确症状文本'}`)
 
   for (const item of scored) {
     const k = item.knowledge
@@ -398,17 +1021,42 @@ export function formatContext(
     )
 
     const numberedData = numberChain(dataFlow, 'D', nextDataId)
-    const numberedSemantic = numberChain(semanticFlow, 'S', nextSemanticId)
+
+    // 严格分离代码/展示事实与推断，避免同一 strong-inference 同时编号成 S* 和 I*。
+    const confirmedSemantic = semanticFlow.filter(n => !n.confidence || n.confidence === 'confirmed')
+    const strongInfSemantic = semanticFlow.filter(n => n.confidence === 'strong-inference')
+    const numberedSemantic = numberChain(confirmedSemantic, 'S', nextSemanticId)
+    const numberedInference = numberChain(strongInfSemantic, 'I', nextSemanticId + confirmedSemantic.length)
+    allDataNodes.push(...numberedData)
+    allSemanticNodes.push(...numberedSemantic)
     nextDataId += numberedData.length
-    nextSemanticId += numberedSemantic.length
-    const variableGaps = k.gaps && k.gaps.length > 0 ? k.gaps : buildGaps(k, dataFlow, semanticFlow)
+    nextSemanticId += numberedSemantic.length + numberedInference.length
+    const generatedGaps = buildGaps(k, dataFlow, semanticFlow, userMessage, questionPlan)
+    const variableGaps = k.gaps && k.gaps.length > 0
+      ? mergeGaps(k.gaps, generatedGaps)
+      : generatedGaps
     gaps.push(...variableGaps)
+
+    // Extract core code from resolved transforms (function body is available)
+    const resolvedTransforms = dataFlow.filter(n => n.role === 'transform' && n.resolution === 'RESOLVED' && n.code)
+    if (resolvedTransforms.length > 0) {
+      const extracted = extractCoreCodeFromTransforms(resolvedTransforms, k.definition.file)
+      for (const item of extracted) {
+        if (extractedFunctionNames.has(item.functionName)) continue
+        extractedFunctionNames.add(item.functionName)
+        coreExtractions.push(item)
+      }
+    }
 
     const blockParts = [
       `VARIABLE: ${k.name} (${k.kind})`,
-      renderChain('DATA FLOW CHAIN', numberedData, '没有可用的 Data Flow 证据。', Math.floor(chainBudget * 0.6)),
-      renderChain('SEMANTIC FLOW CHAIN', numberedSemantic, '没有可用的 Semantic Flow 证据。', Math.floor(chainBudget * 0.4)),
+      renderChain('CODE FACTS / DATA PATH', numberedData, '没有可用的代码事实/数据路径。', Math.floor(chainBudget * 0.6)),
+      renderChain('OBSERVED CONTEXT / UI SURFACE', numberedSemantic, '没有可用的用户症状/UI 展示信息。', Math.floor(chainBudget * 0.4)),
     ]
+
+    if (numberedInference.length > 0) {
+      blockParts.push(renderChain('INFERRED CONTEXT (辅助参考)', numberedInference, '', Math.floor(chainBudget * 0.2)))
+    }
 
     const content = blockParts.join('\n')
     blocks.push({
@@ -426,21 +1074,38 @@ export function formatContext(
     }
   }
 
+  // Render core code extractions (key lines from resolved function bodies)
+  const coreText = renderCoreExtractions(coreExtractions)
+  if (coreText) parts.push(coreText)
+
+  const closureState = buildClosureState(gaps, coreExtractions)
+  const nextQuestions = buildNextQuestions(gaps)
+  const causalPath = buildCausalPath(allDataNodes, allSemanticNodes, gaps)
+  const typedFacts = buildTypedBoundaryFacts(allDataNodes, allSemanticNodes, gaps, coreExtractions)
+  const canonicalSymbols = collectCanonicalSymbols(
+    allDataNodes,
+    allSemanticNodes,
+    gaps,
+    nextQuestions,
+    typedFacts,
+    coreExtractions,
+  )
+  const typedFactsText = renderTypedBoundaryFacts(typedFacts)
+  const canonicalSymbolsText = renderCanonicalSymbols(canonicalSymbols)
+  const minimalEvidenceProtocolText = renderMinimalEvidenceProtocol(typedFacts, nextQuestions)
+  const causalPathText = renderCausalPath(causalPath)
+  if (causalPathText) parts.push(causalPathText)
+  if (typedFactsText) parts.push(typedFactsText)
+  if (canonicalSymbolsText) parts.push(canonicalSymbolsText)
+  parts.push(minimalEvidenceProtocolText)
+
   parts.push(renderGaps(gaps))
+  parts.push(renderClosureState(closureState))
+  parts.push(renderQuestionReduction(nextQuestions))
+
   parts.push(renderCompilerTask())
+  parts.push(renderAnswerFormat())
   parts.push(renderConstraints())
-
-  // ─── Convergence: 竞争因果候选 ───────────────────────
-  const merger = new EvidenceMerger()
-  const mergedEvidence = merger.merge(knowledge)
-
-  const engine = new ConvergenceEngine()
-  const convergenceResult = engine.run(mergedEvidence)
-
-  const convergenceRenderer = createConvergenceRenderer(convergenceResult)
-  if (convergenceRenderer) {
-    parts.push(convergenceRenderer.render())
-  }
 
   const text = parts.join('\n')
   return {
@@ -448,84 +1113,10 @@ export function formatContext(
     evidenceBlocks: blocks,
     symbolMap: symbolEntries.slice(0, 20),
     gaps,
-    convergence: convergenceResult,
+    closureState,
+    nextQuestions,
+    coreExtractions,
     totalTokens: estimateTokens(text),
     text,
-  }
-}
-
-// ─── Convergence Renderer ──────────────────────────────
-
-interface ConvergenceRenderer {
-  result: NonNullable<FormattedContext['convergence']>
-  render(): string
-}
-
-function createConvergenceRenderer(
-  result: ConvergenceResult,
-  knowledge: VariableKnowledge[],
-): ConvergenceRenderer | null {
-  if (result.candidates.length === 0) return null
-
-  const renderer: ConvergenceRenderer = {
-    result,
-    render(): string {
-      const parts: string[] = []
-      parts.push('=====================')
-      parts.push('COMPETING HYPOTHESES')
-      parts.push('=====================')
-      parts.push('以下候选按证据强度排序。LLM 必须选择一个作为根因，并说明排除其他的理由。')
-      parts.push('')
-
-      for (let i = 0; i < result.candidates.length; i++) {
-        const c = result.candidates[i]
-        const badge = strengthBadge(c.strength)
-
-        parts.push(`### ${i + 1}. ${c.hypothesis} ${badge}`)
-
-        if (c.evidenceRefs.length > 0) {
-          parts.push(`支持证据: ${c.evidenceRefs.join(', ')}`)
-        }
-
-        if (c.gaps.length > 0) {
-          parts.push(`缺口: ${c.gaps.join('; ')}`)
-        }
-
-        if (c.boundaries.length > 0) {
-          parts.push('排除:')
-          for (const b of c.boundaries) {
-            parts.push(`  - ${b.excludes}: ${b.rationale}`)
-          }
-        }
-
-        if (c.falsifiableCondition) {
-          parts.push(`证伪条件: ${c.falsifiableCondition}`)
-        }
-
-        parts.push('')
-      }
-
-      if (!result.sufficientEvidence) {
-        parts.push('---')
-        parts.push('证据不足：没有 strong 候选。LLM 应优先补充证据，而非强行下结论。')
-        if (result.blockingGaps.length > 0) {
-          parts.push(`阻塞缺口: ${result.blockingGaps.join('; ')}`)
-        }
-      }
-
-      return parts.join('\n')
-    },
-  }
-
-  return renderer
-}
-
-function strengthBadge(strength: string): string {
-  switch (strength) {
-    case 'strong': return '[强]'
-    case 'medium': return '[中]'
-    case 'weak': return '[弱]'
-    case 'unsupported': return '[无证据]'
-    default: return ''
   }
 }

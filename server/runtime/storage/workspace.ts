@@ -49,12 +49,25 @@ function getDb(): Database.Database {
 // ─── 工具函数 ─────────────────────────────────────────
 
 /**
- * 根据项目路径生成唯一 hash
- * 同一路径始终得到同一 hash
+ * 规范化项目路径。
+ *
+ * path.resolve() 只能消除 ./、../ 和尾部斜杠，不能消除符号链接或路径别名。
+ * Electron 重新选择同一目录时可能得到不同的路径表示，因此项目身份必须以
+ * 文件系统解析后的真实路径为准。
  */
-function projectHash(projectPath: string): string {
+export function normalizeProjectPath(projectPath: string): string {
   const absolute = path.resolve(projectPath)
-  return crypto.createHash('sha256').update(absolute).digest('hex').slice(0, 12)
+  try {
+    return fs.realpathSync.native(absolute)
+  } catch {
+    // 路径暂时不可访问时仍返回稳定的绝对路径，让调用方得到可诊断的结果。
+    return absolute
+  }
+}
+
+/** 根据项目真实路径生成稳定 hash。 */
+function projectHash(projectPath: string): string {
+  return crypto.createHash('sha256').update(normalizeProjectPath(projectPath)).digest('hex').slice(0, 12)
 }
 
 // ─── 导出 ─────────────────────────────────────────────
@@ -82,7 +95,7 @@ export const workspace = {
   /** 注册项目到 metadata.db */
   registerProject(projectPath: string, name?: string): string {
     const hash = projectHash(projectPath)
-    const absolute = path.resolve(projectPath)
+    const absolute = normalizeProjectPath(projectPath)
     getDb().prepare(`
       INSERT OR REPLACE INTO projects (hash, path, name) VALUES (?, ?, ?)
     `).run(hash, absolute, name ?? path.basename(absolute))

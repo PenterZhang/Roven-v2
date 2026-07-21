@@ -1,6 +1,18 @@
 import { create } from 'zustand'
 import { conversationApi, runtimeApi } from '@/utils/api'
 
+export type GenQuality = '1080p' | '2k' | '4k'
+export type GenAspectRatio = '1:1' | '3:4' | '4:3' | '16:9' | '9:16' | '2:3' | '3:2' | '21:9'
+export type GenDuration = 5 | 10 | 15 | 20
+export type GenFrameRate = 24 | 30 | 60
+
+export interface GenSettings {
+  quality: GenQuality
+  aspectRatio: GenAspectRatio
+  duration: GenDuration
+  frameRate: GenFrameRate
+}
+
 export interface AttachedFile {
   id: string
   name: string
@@ -28,6 +40,9 @@ interface DraftState {
   // 项目文件夹（常驻，不随会话切换消失，不存入草稿）
   projectFolder: AttachedFile | null
 
+  // 生成设置（图片/视频质量、宽高比、时长）
+  genSettings: GenSettings
+
   // actions
   setCurrentDraft: (conversationId: string | null) => void
   updateInputText: (text: string) => void
@@ -37,6 +52,7 @@ interface DraftState {
   saveDraft: () => Promise<void>
   loadDraft: (conversationId: string) => Promise<void>
   setProjectFolder: (folder: AttachedFile | null) => void
+  setGenSettings: (settings: Partial<GenSettings>) => void
   saveDraftImmediate: () => Promise<void>
 }
 
@@ -48,6 +64,7 @@ export const useDraftStore = create<DraftState>((set, get) => ({
   currentInputText: '',
   currentAttachedFiles: [],
   projectFolder: null,
+  genSettings: { quality: '1080p', aspectRatio: '1:1', duration: 10, frameRate: 24 },
 
   setCurrentDraft: (conversationId) => {
     if (!conversationId) {
@@ -212,6 +229,10 @@ export const useDraftStore = create<DraftState>((set, get) => ({
     } else if (currentId && !folder) {
       try { localStorage.removeItem(`roven-project-${currentId}`) } catch {}
     }
+  },
+
+  setGenSettings: (settings) => {
+    set((state) => ({ genSettings: { ...state.genSettings, ...settings } }))
   },
 
   // 立即保存草稿（取消防抖，直接写后端）

@@ -2,7 +2,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { Project, SourceFile, SyntaxKind } from 'ts-morph'
 import type { Runtime, Capability, Query, Action, Result, Event, EventHandler } from '../../types.js'
-import { workspace } from '../../storage/workspace.js'
+import { normalizeProjectPath, workspace } from '../../storage/workspace.js'
 import { ProjectStore } from '../../storage/projectStore.js'
 import { scanProject } from './scanner.js'
 import { buildIndex } from '../../core/symbolIndexer.js'
@@ -33,6 +33,8 @@ export class CodeRuntime implements Runtime {
   private rootPath: string | null = null
   private store: ProjectStore | null = null
   private queryEngine: QueryEngine | null = null
+  private indexSource: 'none' | 'fresh-index' | 'restored-cache' | 'stale-cache' | 'index-failed' = 'none'
+  private lastIndexError: string | null = null
   private eventHandlers = new Map<string, Set<EventHandler>>()
   /** Lazy-initialized ts-morph project，用于按需解析文件 */
   private _astProject: Project | null = null
@@ -40,6 +42,20 @@ export class CodeRuntime implements Runtime {
   /** 获取 QueryEngine 实例（供 TraversalEngine 使用） */
   getQueryEngine(): QueryEngine | null {
     return this.queryEngine
+  }
+
+  getIndexState(): {
+    status: typeof this.status
+    source: typeof this.indexSource
+    stats?: ReturnType<ProjectStore['getStats']>
+    error?: string
+  } {
+    return {
+      status: this.status,
+      source: this.indexSource,
+      stats: this.store?.getStats(),
+      error: this.lastIndexError ?? undefined,
+    }
   }
 
   /** 获取 lazy AST project */
@@ -72,63 +88,81 @@ export class CodeRuntime implements Runtime {
   }
 
   async index(rootPath: string): Promise<void> {
-    this.rootPath = rootPath
-    this.store = new ProjectStore(rootPath)
-    workspace.registerProject(rootPath)
+    const normalizedRootPath = normalizeProjectPath(rootPath)
+    this.rootPath = normalizedRootPath
+    this.status = 'initializing'
+    this.indexSource = 'none'
+    this.lastIndexError = null
+    this.store?.close()
+    this.store = new ProjectStore(normalizedRootPath)
+    this.queryEngine = null
+    workspace.registerProject(normalizedRootPath)
 
-    this.emit({ type: 'index:start', payload: { rootPath } })
+    try {
+      this.emit({ type: 'index:start', payload: { rootPath: normalizedRootPath } })
 
-    // 1. Scanner：发现文件
-    const files = scanProject(rootPath)
-    this.emit({ type: 'index:scanned', payload: { count: files.length } })
+      // 1. Scanner：发现文件
+      const files = scanProject(normalizedRootPath)
+      this.emit({ type: 'index:scanned', payload: { count: files.length } })
 
-    // 2. 增量 diff：检测新增、修改、删除的文件
-    const existingFiles = this.store.getFileMetadata()
-    const currentPaths = new Set(files.map(f => f.path))
-    const skipFiles = new Set<string>()
+      // 2. 增量 diff：检测新增、修改、删除的文件
+      const existingFiles = this.store.getFileMetadata()
+      const currentPaths = new Set(files.map(f => f.path))
+      const skipFiles = new Set<string>()
 
-    for (const file of files) {
-      const existing = existingFiles.get(file.path)
-      if (existing && existing.hash === file.hash && existing.symbolHash) {
-        skipFiles.add(file.path)
+      for (const file of files) {
+        const existing = existingFiles.get(file.path)
+        if (existing && existing.hash === file.hash && existing.symbolHash) {
+          skipFiles.add(file.path)
+        }
       }
-    }
 
-    // 删除磁盘上已不存在的文件
-    for (const [path] of existingFiles) {
-      if (!currentPaths.has(path)) {
-        this.store.deleteFile(path)
+      // 删除磁盘上已不存在的文件
+      for (const [path] of existingFiles) {
+        if (!currentPaths.has(path)) {
+          this.store.deleteFile(path)
+        }
       }
+
+      const skipped = skipFiles.size
+      const changed = files.length - skipped
+      if (skipped > 0) {
+        console.log(`[CodeRuntime] Incremental: ${changed} changed, ${skipped} unchanged`)
+      }
+
+      // 3. SymbolIndexer：解析 + 提取 + 写入（跳过未变化的文件）
+      const result = buildIndex(files, normalizedRootPath, this.store, (progress) => {
+        this.emit({ type: 'index:progress', payload: progress })
+      }, skipFiles)
+
+      // 4. 更新增量字段（mtime, prev_hash, symbol_hash）
+      // 只更新实际变化的文件，跳过的文件保留原有 symbol_hash
+      for (const file of files) {
+        if (skipFiles.has(file.path)) continue
+        const existing = existingFiles.get(file.path)
+        const symHash = result.symbolHashes.get(file.path) ?? ''
+        this.store.updateFile(file.path, file.hash, existing?.hash ?? file.hash, file.mtime, symHash)
+      }
+
+      const stats = this.store.getStats()
+      console.log(`[CodeRuntime] Indexed delta: ${result.totalFiles} files, ${result.totalSymbols} symbols, ${result.totalReferences} refs, ${result.totalCallEdges} call edges, ${result.totalDependencies} deps, ${result.totalAssignments} assignments`)
+      console.log(`[CodeRuntime] Query store ready (${changed} changed, ${skipped} restored): ${stats.files} files, ${stats.symbols} symbols, ${stats.references} refs, ${stats.callEdges} call edges, ${stats.dependencies} deps, ${stats.assignments} assignments`)
+
+      // 5. 初始化查询引擎
+      this.queryEngine = new QueryEngine(this.store)
+
+      workspace.markIndexed(normalizedRootPath)
+      this.indexSource = 'fresh-index'
+      this.status = 'ready'
+      this.emit({ type: 'index:complete', payload: { ...result, finalStats: stats } })
+    } catch (err: any) {
+      this.queryEngine = null
+      this.indexSource = 'index-failed'
+      this.lastIndexError = err.message
+      this.status = 'error'
+      this.emit({ type: 'index:error', payload: { error: err.message } })
+      throw err
     }
-
-    const skipped = skipFiles.size
-    const changed = files.length - skipped
-    if (skipped > 0) {
-      console.log(`[CodeRuntime] Incremental: ${changed} changed, ${skipped} unchanged`)
-    }
-
-    // 3. SymbolIndexer：解析 + 提取 + 写入（跳过未变化的文件）
-    const result = buildIndex(files, rootPath, this.store, (progress) => {
-      this.emit({ type: 'index:progress', payload: progress })
-    }, skipFiles)
-
-    // 4. 更新增量字段（mtime, prev_hash, symbol_hash）
-    // 只更新实际变化的文件，跳过的文件保留原有 symbol_hash
-    for (const file of files) {
-      if (skipFiles.has(file.path)) continue
-      const existing = existingFiles.get(file.path)
-      const symHash = result.symbolHashes.get(file.path) ?? ''
-      this.store.updateFile(file.path, file.hash, existing?.hash ?? file.hash, file.mtime, symHash)
-    }
-
-    console.log(`[CodeRuntime] Indexed: ${result.totalFiles} files, ${result.totalSymbols} symbols, ${result.totalReferences} refs, ${result.totalCallEdges} call edges, ${result.totalDependencies} deps, ${result.totalAssignments} assignments`)
-
-    // 5. 初始化查询引擎
-    this.queryEngine = new QueryEngine(this.store)
-
-    workspace.markIndexed(rootPath)
-    this.status = 'ready'
-    this.emit({ type: 'index:complete', payload: result })
   }
 
   async destroy(): Promise<void> {
@@ -140,6 +174,8 @@ export class CodeRuntime implements Runtime {
     if (this._astProject) {
       this._astProject = null
     }
+    this.indexSource = 'none'
+    this.lastIndexError = null
     this.status = 'idle'
   }
 
@@ -150,28 +186,38 @@ export class CodeRuntime implements Runtime {
    * 用于服务器重启后恢复状态
    */
   setRootPath(rootPath: string): void {
-    if (this.rootPath === rootPath && this.queryEngine) return
-    this.rootPath = rootPath
-    this.store = new ProjectStore(rootPath)
+    const normalizedRootPath = normalizeProjectPath(rootPath)
+    if (this.rootPath === normalizedRootPath && this.queryEngine) return
+
+    this.store?.close()
+    this.rootPath = normalizedRootPath
+    this.store = new ProjectStore(normalizedRootPath)
+    this.queryEngine = null
     const count = (this.store as any).db.prepare('SELECT COUNT(*) as c FROM symbols').get() as any
     if (count && count.c > 0) {
       this.queryEngine = new QueryEngine(this.store)
       this.status = 'ready'
-      console.log(`[CodeRuntime] Restored from SQLite: ${count.c} symbols`)
+      this.indexSource = 'restored-cache'
+      this.lastIndexError = null
+      const stats = this.store.getStats()
+      console.log(`[CodeRuntime] Restored query store from SQLite: ${stats.files} files, ${stats.symbols} symbols, ${stats.references} refs, ${stats.callEdges} call edges, ${stats.dependencies} deps, ${stats.assignments} assignments`)
     } else {
+      // initialize() 只表示 Runtime 本身已初始化，不代表当前项目已有可查询索引。
+      // 必须显式回到 idle，让 chat 路由触发并等待项目索引完成。
+      this.status = 'idle'
+      this.indexSource = 'none'
       // DB 为空但 files 表可能有残留数据，清空以确保下次索引不会被跳过
       const fileCount = (this.store as any).db.prepare('SELECT COUNT(*) as c FROM files').get() as any
       if (fileCount && fileCount.c > 0) {
         console.log(`[CodeRuntime] DB has ${fileCount.c} files but 0 symbols, clearing stale data`)
         this.store.clearAll()
+        this.indexSource = 'stale-cache'
       }
     }
   }
 
 
   async search(query: Query): Promise<Result> {
-    if (!this.queryEngine) return { success: false, error: 'Not indexed. Call index() first.' }
-
     if (!this.queryEngine) return { success: false, error: 'Not indexed. Call index() first.' }
 
     switch (query.type) {
@@ -516,8 +562,11 @@ export class CodeRuntime implements Runtime {
         // init 是 origin（值的真正来源）
         origin = enriched
       } else if (this.isExternalSource(a.source_expr)) {
-        // 从外部数据源赋值 → primary
-        primary = enriched
+        // 第一条外部赋值作为 primary，其余外部赋值也必须保留。
+        // reactive 对象的多个属性通常会分别赋值；反复覆盖 primary 会导致
+        // high/low 等关键链路只剩最后一个属性。
+        if (!primary) primary = enriched
+        else others.push(enriched)
       } else {
         others.push(enriched)
       }
@@ -619,6 +668,58 @@ export class CodeRuntime implements Runtime {
       })
     }
 
+    const transformKeys = new Set<string>()
+
+    const addResolvedTransforms = (text: string | undefined, file: string, line: number, context?: string) => {
+      if (!text) return
+
+      // 引用索引把 `obj.high = convertBs(...)` 记录为属性 read，而不是 call。
+      // 因此必须同时从赋值表达式/代码片段中发现调用，不能只依赖 callRefs。
+      const callPattern = /\b([A-Za-z_$][\w$]*)\s*\(/g
+      const ignored = new Set(['if', 'for', 'while', 'switch', 'catch', 'function', 'ref', 'reactive'])
+      let match: RegExpExecArray | null
+      while ((match = callPattern.exec(text)) !== null) {
+        const funcName = match[1]
+        if (ignored.has(funcName)) continue
+
+        const symbol = this.queryEngine!.findSymbol(funcName)
+        const functionSymbol = symbol?.find((candidate: any) =>
+          candidate.kind === 'function' || candidate.kind === 'method'
+        )
+        if (!functionSymbol) continue
+
+        const key = `${funcName}:${functionSymbol.file_path}:${functionSymbol.line}`
+        if (transformKeys.has(key)) continue
+
+        const funcBody = this.resolveFunctionBody(functionSymbol.file_path, functionSymbol.line)
+        if (!funcBody) continue
+
+        transformKeys.add(key)
+        dataFlow.push({
+          role: 'transform',
+          file,
+          line,
+          expr: text,
+          context: context || `${funcName}(...)`,
+          code: this.readSnippet(file, line, 4),
+          functionBody: funcBody,
+          note: `变量进入函数 ${funcName}() — 已解析函数体`,
+          resolution: 'RESOLVED',
+          transformName: funcName,
+        })
+      }
+    }
+
+    // 先从赋值链发现转换函数。这是 reactive 属性赋值最可靠的入口。
+    for (const item of [primary, ...others].filter(Boolean)) {
+      addResolvedTransforms(item.expr, item.file, item.line, item.expr)
+    }
+
+    // 变量作为参数传入函数时，引用本身通常只是 read；再从代表性读取代码发现调用。
+    for (const r of otherRefs.slice(0, 8)) {
+      addResolvedTransforms(this.readSnippet(r.file_path, r.line, 2), r.file_path, r.line, r.context)
+    }
+
     for (const r of callRefs.slice(0, 4)) {
       // 尝试解析被调用函数的实现
       const funcName = this.extractFuncName(r.context)
@@ -645,8 +746,16 @@ export class CodeRuntime implements Runtime {
         resolution,
       }
       if (funcBody) {
-        node.code = funcBody
+        const resolvedSymbol = this.queryEngine!.findSymbol(funcName!)?.[0]
+        const key = resolvedSymbol
+          ? `${funcName}:${resolvedSymbol.file_path}:${resolvedSymbol.line}`
+          : `${funcName}:${r.file_path}:${r.line}`
+        if (transformKeys.has(key)) continue
+        transformKeys.add(key)
+        // 完整函数体只交给 Semantic Kernel；Prompt 中的 D* 节点保留调用点片段。
+        node.functionBody = funcBody
         node.note = `变量进入函数 ${funcName}() — 已解析函数体`
+        node.transformName = funcName!
       }
       dataFlow.push(node)
     }

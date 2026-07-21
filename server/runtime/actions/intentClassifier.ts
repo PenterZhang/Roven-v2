@@ -1,164 +1,387 @@
 import type { CodeRuntime } from '../runtimes/code/index.js'
 import { IntentType, type ConfidenceResult } from './types.js'
-import type { IntentResult, Entity, EntityType } from '../planner/types.js'
+import type { IntentResult, Entity, QuestionPlan } from '../planner/types.js'
+import { QuestionPlanner } from '../planner/questionPlanner.js'
 
 /**
- * Intent Classifier
+ * Intent Classifier — 三段式意图路由
  *
- * 三层验证：
- *   1. 关键词匹配
- *   2. Entity Resolution（findSymbol 是否找到）
- *   3. 目标名字验证（是否合法标识符）
+ * 架构原则：确定性任务不走 LLM，LLM 只处理"意图本身模糊"的边界情况
  *
- * 输出 ConfidenceResult，≥ 0.8 → Rename，< 0.8 → AiEdit
+ * ── 第一段：Rule Matcher（高置信，不查代码）────────────────────
+ * 命中确定性 patterns → 直接返回，confidence = 0.95~1.0
+ *
+ * ── 第二段：Entity Resolution（查符号索引）──────────────────
+ * 验证 oldName 是否存在于代码中，区分 Rename / Ambiguous / AiEdit
+ *
+ * ── 第三段：Intent Parser（仅在意图模糊时调用 LLM）──────────
+ * 只有当 Rule Matcher 未命中且实体模糊时，才走 QuestionPlanner + LLM
  */
 
-// ─── 关键词模式 ─────────────────────────────────────────────
+// ─── Deterministic Patterns（第一段）────────────────────────────────
 
-/** 强 rename 关键词（直接明确） */
-const STRONG_RENAME_PATTERNS = [
-  /重命名/i,
-  /rename/i,
-  /改名/i,
-  /把\s*(\S+)\s*(?:重)?命名为\s*(\S+)/,
-  /rename\s+(\S+)\s+(?:to|as)\s+(\S+)/i,
-]
-
-/** 中等 rename 关键词（需要进一步验证） */
-const MEDIUM_RENAME_PATTERNS = [
-  /把\s*(\S+)\s*(?:改|换)(?:成|为)\s*(\S+)/,
-  /将\s*(\S+)\s*(?:改|换)(?:成|为)\s*(\S+)/,
-  /(?:改|换)(?:成|为)\s*(\S+)/,
+/** 确定性 Action Patterns — 直接返回 intent，confidence = 1.0 */
+const DETERMINISTIC_PATTERNS: Array<{
+  intent: 'rename' | 'delete' | 'format' | 'lookup' | 'investigate'
+  patterns: RegExp[]
+  extract?: (match: RegExpMatchArray) => { oldName?: string; newName?: string }
+}> = [
+  {
+    intent: 'rename',
+    patterns: [
+      // 显式 rename 指令
+      /^重命名\s+(\S+)\s+(?:为|to|as)\s+(\S+)/i,
+      /^rename\s+(\S+)\s+(?:to|as)\s+(\S+)/i,
+      /^改名\s+(\S+)\s+(?:为|to)\s+(\S+)/i,
+      // "把 X 重命名为 Y"
+      /把\s+(\S+)\s+重命名为\s+(\S+)/,
+      // "把 X 改成 Y"（强场景，无歧义）
+      /把\s+(\S+)\s+改成\s+(\S+)/,
+      // "把 X 改为 Y"
+      /把\s+(\S+)\s+改为\s+(\S+)/,
+    ],
+    extract: (m) => ({ oldName: m[1], newName: m[2] }),
+  },
+  {
+    intent: 'delete',
+    patterns: [
+      /^删除\s+(\S+)/,
+      /^delete\s+(\S+)/i,
+      /^删掉\s+(\S+)/,
+      /把\s+(\S+)\s+删掉/,
+      /把\s+(\S+)\s+删除/,
+    ],
+    extract: (m) => ({ oldName: m[1] }),
+  },
+  {
+    intent: 'lookup',
+    patterns: [
+      // 显式 lookup 指令
+      /^查看\s+(\S+)/,
+      /^查找\s+(\S+)/,
+      /^看看\s+(\S+)/,
+      /^打开\s+(\S+)/,
+      // "哪里调用了 xxx"
+      /(?:哪里|哪儿|哪个)\s*(?:调用|使用|引用|引用了)\s+(\S+)/,
+    ],
+    extract: (m) => ({ oldName: m[1] }),
+  },
+  {
+    intent: 'investigate',
+    patterns: [
+      // 明确的调查意图
+      /(?:为什么|为啥|怎么回事)\s*(.{0,30}?)\s*(?:错|不对|异常|有问题|出问题)/,
+    ],
+  },
 ]
 
 /** 合法标识符正则 */
 const VALID_IDENTIFIER = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/
 
-// ─── 分类器 ─────────────────────────────────────────────────
+/** 从消息中提取疑似标识符（用于 lookup/investigate 的实体识别） */
+function extractIdentifier(message: string): string | null {
+  // 找第一个英文/中文标识符
+  const patterns = [
+    // {{ template }} 格式
+    /\{\{([^{}]+)\}\}/,
+    // PascalCase / camelCase
+    /\b([A-Z][a-zA-Z0-9]{2,})\b/,
+    // 英文单词
+    /\b([a-z][a-zA-Z0-9_]{2,})\b/,
+  ]
+
+  for (const p of patterns) {
+    const m = message.match(p)
+    if (m) return m[1]
+  }
+  return null
+}
+
+// ─── IntentClassifier ─────────────────────────────────────────────
 
 export class IntentClassifier {
   constructor(private codeRuntime: CodeRuntime) {}
 
+  // ══════════════════════════════════════════════════════════════
+  //  第一段：Deterministic Rule Matcher
+  //  高置信 patterns → 直接返回 intent，不查代码，不走 LLM
+  // ══════════════════════════════════════════════════════════════
+
+  private matchDeterministic(message: string): {
+    intent: 'rename' | 'delete' | 'lookup' | 'investigate' | 'format'
+    oldName?: string
+    newName?: string
+    reason: string
+  } | null {
+    for (const group of DETERMINISTIC_PATTERNS) {
+      for (const pattern of group.patterns) {
+        const match = message.match(pattern)
+        if (match) {
+          const extracted = group.extract ? group.extract(match) : {}
+          return {
+            intent: group.intent,
+            oldName: extracted.oldName,
+            newName: extracted.newName,
+            reason: `Rule: ${pattern}`,
+          }
+        }
+      }
+    }
+    return null
+  }
+
+  // ══════════════════════════════════════════════════════════════
+  //  第二段：Entity Resolution（查符号索引）
+  //  验证 oldName 是否存在，区分 Rename / Ambiguous / AiEdit
+  // ══════════════════════════════════════════════════════════════
+
   /**
-   * 分类用户意图
+   * 完整的意图分类（用于 Action Layer）
+   * 流程：Rule Matcher → Entity Resolution → Confidence
    */
   async classify(rootPath: string, message: string): Promise<ConfidenceResult> {
-    // 第一层：关键词匹配
-    const keywordResult = this.matchKeywords(message)
-    if (!keywordResult) {
-      return { type: IntentType.Query, confidence: 0.9, reason: '无 rename 关键词' }
+    // ── 第一段：Rule Matcher ──
+    const deterministic = this.matchDeterministic(message)
+    if (deterministic) {
+      // 确定性任务：只验证 newName 是否合法
+      if (deterministic.newName && !VALID_IDENTIFIER.test(deterministic.newName)) {
+        return {
+          type: IntentType.AiEdit,
+          confidence: 0.6,
+          reason: `目标名字 "${deterministic.newName}" 不是合法标识符`,
+        }
+      }
+
+      // 如果有 oldName，查符号索引
+      if (deterministic.oldName) {
+        const symbolResult = await this.resolveEntity(rootPath, deterministic.oldName)
+
+        if (symbolResult.count === 0) {
+          // 符号不在索引中 → 无法执行确定性修改
+          return {
+            type: IntentType.AiEdit,
+            confidence: 0.5,
+            reason: `符号 "${deterministic.oldName}" 不在索引中，需要 LLM 确认`,
+          }
+        }
+
+        if (symbolResult.count === 1) {
+          const sym = symbolResult.symbols[0]
+          return {
+            type: IntentType.Rename,
+            confidence: 1.0,
+            oldName: deterministic.oldName,
+            newName: deterministic.newName,
+            symbolId: sym.id,
+            symbolFile: sym.file,
+            symbolLine: sym.line,
+            reason: `确定性 Rule Matcher + 唯一符号匹配`,
+          }
+        }
+
+        // 多个同名符号 → 歧义
+        return {
+          type: IntentType.Ambiguous,
+          confidence: 0.95,
+          oldName: deterministic.oldName,
+          newName: deterministic.newName,
+          ambiguousSymbols: symbolResult.symbols,
+          reason: `找到 ${symbolResult.count} 个同名符号`,
+        }
+      }
+
+      // 没有 oldName 的确定性 intent（如 "删除 xxx" 但 xxx 不明确）
+      if (deterministic.intent === 'delete' || deterministic.intent === 'lookup') {
+        return {
+          type: IntentType.AiEdit,
+          confidence: 0.5,
+          reason: `确定性 intent="${deterministic.intent}" 但缺少目标符号`,
+        }
+      }
     }
 
-    const { oldName, newName, strength } = keywordResult
+    // ── 第二段：Entity Resolution（普通消息，查符号索引辅助判断）──
+    const identifier = extractIdentifier(message)
+    if (identifier) {
+      const symbolResult = await this.resolveEntity(rootPath, identifier)
 
-    // 第二层：Entity Resolution
-    const symbolResult = await this.resolveEntity(rootPath, oldName)
+      if (symbolResult.count === 1) {
+        // 找到唯一符号 → 可能是 lookup/investigate
+        const sym = symbolResult.symbols[0]
+        return {
+          type: IntentType.Query,
+          confidence: 0.7,
+          reason: `识别到符号 "${identifier}"，请明确是查看还是修改`,
+        }
+      }
 
-    // 第三层：目标名字验证
-    const targetValid = this.validateTarget(newName)
+      if (symbolResult.count > 1) {
+        return {
+          type: IntentType.Ambiguous,
+          confidence: 0.8,
+          ambiguousSymbols: symbolResult.symbols,
+          reason: `找到 ${symbolResult.count} 个同名符号 "${identifier}"`,
+        }
+      }
+    }
 
-    // 计算 confidence
-    return this.computeConfidence(strength, symbolResult, targetValid, oldName, newName)
+    // ── 无法确定 → 降级 AiEdit ──
+    return {
+      type: IntentType.AiEdit,
+      confidence: 0.4,
+      reason: '无法从输入中提取确定性意图',
+    }
   }
 
+  // ══════════════════════════════════════════════════════════════
+  //  第三段：Query Intent Parser（chat.ts 专用）
+  //  只有在 Rule Matcher 未命中时才调用 QuestionPlanner
+  // ══════════════════════════════════════════════════════════════
+
   /**
-   * 分类查询意图（V2: lookup / investigate）
+   * 分类查询意图（lookup / investigate）
    *
-   * 在 rename 检测之后调用，用于判断是否需要代码上下文注入
+   * 与 classify() 的区别：
+   * - classify() 用于 Action Layer，需要决定是否执行确定性修改
+   * - classifyQuery() 用于 Chat，只决定是否注入代码上下文
    */
   async classifyQuery(message: string): Promise<IntentResult> {
-    // 1. 先检测 investigate 意图（"为什么...错"、"...从哪来的"）
-    const investigateResult = this.detectInvestigate(message)
-    if (investigateResult) {
-      console.log(`[IntentClassifier] classifyQuery: entity=${investigateResult.entity?.name} → intent=investigate confidence=${investigateResult.confidence}`)
-      return investigateResult
-    }
-
-    // 2. 提取实体
-    const entity = this.extractEntity(message)
-
-    if (!entity) {
-      console.log(`[IntentClassifier] classifyQuery: entity=none → intent=explain`)
-      return { intent: 'explain', confidence: 0.5, reason: '未识别到代码实体' }
-    }
-
-    // 3. 用 confidence 区分是否值得查 Runtime
-    if (entity.type === 'symbol' || entity.type === 'component') {
+    // ── Step 0: QuestionPlanner（用于 investigate 检测）──
+    const questionPlan = QuestionPlanner.plan(message)
+    if (questionPlan.intent === 'investigate' && questionPlan.entities.length > 0) {
       const result: IntentResult = {
-        intent: 'lookup',
+        intent: 'investigate',
         confidence: 0.9,
-        entity,
-        reason: `识别到${entity.type === 'component' ? '组件' : '符号'}: ${entity.name}`,
+        entity: questionPlan.entities[0],
+        entities: questionPlan.entities,
+        questionPlan,
+        reason: `QuestionPlanner: ${questionPlan.coreQuestion}`,
       }
-      console.log(`[IntentClassifier] classifyQuery: entity=${entity.name} type=${entity.type} → intent=lookup confidence=0.9`)
+      console.log(`[IntentClassifier] questionPlan: core="${questionPlan.coreQuestion}" entities=${questionPlan.entities.map(e => e.name).join(', ')}`)
       return result
     }
 
-    if (entity.type === 'file') {
-      const result: IntentResult = {
-        intent: 'lookup',
-        confidence: 0.85,
-        entity,
-        reason: `识别到文件路径: ${entity.name}`,
+    // ── Step 1: 先用 deterministic patterns 检测确定性 intent ──
+    const deterministic = this.matchDeterministic(message)
+    if (deterministic) {
+      if (deterministic.intent === 'lookup') {
+        // "查看 xxx" / "哪里调用了 xxx"
+        const name = deterministic.oldName || extractIdentifier(message)
+        if (name) {
+          return {
+            intent: 'lookup',
+            confidence: 1.0,
+            entity: { type: 'symbol', name, raw: name },
+            questionPlan,
+            reason: `确定性 lookup pattern: ${deterministic.reason}`,
+          }
+        }
       }
-      console.log(`[IntentClassifier] classifyQuery: entity=${entity.name} type=file → intent=lookup confidence=0.85`)
-      return result
-    }
 
-    console.log(`[IntentClassifier] classifyQuery: entity=${entity.name} type=${entity.type} → intent=explain`)
-    return { intent: 'explain', confidence: 0.5, reason: '实体类型未知' }
-  }
+      if (deterministic.intent === 'delete') {
+        // "删除 xxx" → 这不是 lookup，但也不是纯 query
+        // 交给 Action Layer 处理（不走 classifyQuery）
+        return {
+          intent: 'explain',
+          confidence: 0.5,
+          questionPlan,
+          reason: `delete intent 应走 Action Layer`,
+        }
+      }
 
-  /**
-   * 检测 investigate 意图
-   *
-   * 模式：
-   * - 为什么 xxx 错/不对/异常/显示不对
-   * - xxx 从哪来的 / xxx 来源
-   * - xxx 怎么不对 / xxx 为什么是这个值
-   */
-  private detectInvestigate(message: string): IntentResult | null {
-    // 调查类关键词
-    const investigatePatterns = [
-      /为什么\s*(.{1,20}?)\s*(?:错|不对|异常|显示不对|不对劲|有问题|出问题)/,
-      /(.{1,20}?)\s*(?:错|不对|异常|显示不对|不对劲|有问题|出问题)\s*(?:了|呢|啊)/,
-      /(.{1,20}?)\s*(?:从哪来|来源|哪来的|怎么来的)/,
-      /(?:检查|排查|看看|分析)\s*(.{1,20}?)\s*(?:的)?\s*(?:问题|bug|错误|逻辑)/,
-      /(.{1,20}?)\s*(?:是不是|有没有)\s*(?:写反|搞错|弄错|写错)/,
-    ]
-
-    for (const pattern of investigatePatterns) {
-      const match = message.match(pattern)
-      if (match) {
-        const captured = match[1].trim()
-        // 从捕获的文本中提取实体
-        const entity = this.extractEntity(captured) || this.extractEntity(message)
+      if (deterministic.intent === 'investigate') {
+        // "为什么 xxx 错了"
+        const entity = questionPlan.entities[0] || (deterministic.oldName ? { type: 'symbol' as const, name: deterministic.oldName, raw: deterministic.oldName } : null)
         if (entity) {
-          // 只用模板 {{ }} 提取的核心变量，不用正则噪音
-          const templateEntities = this.extractTemplateEntities(message)
-          const entities = templateEntities.length > 0 ? templateEntities : [entity]
           return {
             intent: 'investigate',
-            confidence: 0.85,
-            entity: entities[0],
-            entities,
-            reason: `调查模式匹配: "${captured}"`,
+            confidence: 0.95,
+            entity,
+            entities: questionPlan.entities.length > 0 ? questionPlan.entities : [entity],
+            questionPlan,
+            reason: `确定性 investigate pattern: ${deterministic.reason}`,
           }
         }
       }
     }
 
-    return null
+    // ── Step 2: 从 {{ }} 提取实体（investigate 专用）──
+    const templateEntities = this.extractTemplateEntities(message)
+    if (templateEntities.length > 0) {
+      console.log(`[IntentClassifier] template-only entities: ${templateEntities.map(e => e.name).join(', ')}`)
+      return {
+        intent: 'lookup',
+        confidence: 0.9,
+        entity: templateEntities[0],
+        entities: templateEntities,
+        questionPlan,
+        reason: '从模板中提取到实体',
+      }
+    }
+
+    // ── Step 3: 通用实体提取 ──
+    const entity = this.extractEntity(message)
+    if (entity) {
+      const intent = entity.type === 'component' ? 'lookup' : 'lookup'
+      return {
+        intent,
+        confidence: 0.8,
+        entity,
+        questionPlan,
+        reason: `识别到${entity.type === 'component' ? '组件' : '符号'}: ${entity.name}`,
+      }
+    }
+
+    // ── Step 4: 没有任何线索 → explain ──
+    return {
+      intent: 'explain',
+      confidence: 0.3,
+      questionPlan,
+      reason: '未识别到代码实体',
+    }
+  }
+
+  // ══════════════════════════════════════════════════════════════
+  //  私有方法
+  // ══════════════════════════════════════════════════════════════
+
+  /**
+   * 第二层：Entity Resolution
+   */
+  private async resolveEntity(rootPath: string, name: string): Promise<{
+    found: boolean
+    count: number
+    symbols: Array<{ id: number; name: string; kind: string; file: string; line: number }>
+  }> {
+    this.codeRuntime.setRootPath(rootPath)
+    const result = await this.codeRuntime.search({ type: 'findSymbol', name })
+    if (!result.success || !Array.isArray(result.data) || result.data.length === 0) {
+      return { found: false, count: 0, symbols: [] }
+    }
+    const symbols = (result.data as any[]).map((s) => ({
+      id: s.id,
+      name: s.name,
+      kind: s.kind,
+      file: s.file_path,
+      line: s.line,
+    }))
+    return { found: true, count: symbols.length, symbols }
   }
 
   /**
-   * 只从 {{ }} 模板中提取变量名（investigate 专用，无噪音）
+   * 从 {{ }} 模板中提取变量名（investigate 专用，无噪音）
    */
   private extractTemplateEntities(message: string): Entity[] {
     const entities: Entity[] = []
     const seen = new Set<string>()
     const templateExprs = message.match(/\{\{([\s\S]*?)\}\}/g) || []
-    const jsKeywords = new Set(['true', 'false', 'null', 'undefined', 'return', 'if', 'else', 'for', 'while', 'const', 'let', 'var', 'function', 'class', 'import', 'export', 'default', 'new', 'this', 'typeof', 'instanceof', 'void', 'delete', 'in', 'of', 'do', 'switch', 'case', 'break', 'continue', 'throw', 'try', 'catch', 'finally', 'async', 'await', 'yield'])
+    const jsKeywords = new Set([
+      'true', 'false', 'null', 'undefined', 'return', 'if', 'else', 'for', 'while',
+      'const', 'let', 'var', 'function', 'class', 'import', 'export', 'default',
+      'new', 'this', 'typeof', 'instanceof', 'void', 'delete', 'in', 'of', 'do',
+      'switch', 'case', 'break', 'continue', 'throw', 'try', 'catch', 'finally',
+      'async', 'await', 'yield',
+    ])
 
     for (const expr of templateExprs) {
       const ids = expr.match(/\b([a-zA-Z_$][\w]*(?:\.[a-zA-Z_$][\w]*)*)\b/g) || []
@@ -172,264 +395,37 @@ export class IntentClassifier {
         }
       }
     }
-
-    console.log(`[IntentClassifier] template-only entities: ${entities.map(e => e.name).join(', ')}`)
     return entities
   }
 
   /**
-   * 从消息中提取所有代码实体
-   */
-  private extractAllEntities(message: string): Entity[] {
-    const entities: Entity[] = []
-    const seen = new Set<string>()
-    const templateEntities: Entity[] = []  // 模板提取的高优先级实体
-
-    // ─── 1. 从模板代码 {{ }} 中精准提取变量名（最高优先级）──
-    const templateExprs = message.match(/\{\{([\s\S]*?)\}\}/g) || []
-    for (const expr of templateExprs) {
-      // 提取标识符链：bloodSugarRanges.low → bloodSugarRanges, isDefaultUnit, TIR.value
-      const ids = expr.match(/\b([a-zA-Z_$][\w]*(?:\.[a-zA-Z_$][\w]*)*)\b/g) || []
-      const jsKeywords = new Set(['true', 'false', 'null', 'undefined', 'return', 'if', 'else', 'for', 'while', 'const', 'let', 'var', 'function', 'class', 'import', 'export', 'default', 'new', 'this', 'typeof', 'instanceof', 'void', 'delete', 'in', 'of', 'do', 'switch', 'case', 'break', 'continue', 'throw', 'try', 'catch', 'finally', 'async', 'await', 'yield'])
-      for (const id of ids) {
-        const baseName = id.split('.')[0]  // 取链头：bloodSugarRanges.low → bloodSugarRanges
-        if (baseName.length < 3 || jsKeywords.has(baseName)) continue
-        if (!seen.has(baseName)) {
-          seen.add(baseName)
-          const entity = this.extractEntity(baseName)
-          if (entity) templateEntities.push(entity)
-        }
-      }
-    }
-
-    // ─── 2. 通用正则提取（补充模板没覆盖到的）──────
-    const patterns = [
-      /<(el-[a-z-]+)/g,  // Element UI 组件
-      /<([A-Z][A-Za-z0-9]+)/g,  // PascalCase 组件
-      /[\w\-/]+\.(?:ts|tsx|js|jsx|vue|css|scss)/g,  // 文件路径
-      /\b([a-z][a-zA-Z0-9]*([A-Z][a-zA-Z0-9]+)+)\b/g,  // camelCase
-      /\b([A-Z][a-zA-Z0-9]{2,})\b/g,  // PascalCase
-      /\b([a-zA-Z_][a-zA-Z0-9_]{2,})\b/g,  // 单个英文标识符
-    ]
-
-    for (const pattern of patterns) {
-      let match
-      while ((match = pattern.exec(message)) !== null) {
-        const name = match[1] || match[0]
-        if (!seen.has(name)) {
-          seen.add(name)
-          const entity = this.extractEntity(name)
-          if (entity) entities.push(entity)
-        }
-      }
-    }
-
-    // ─── 3. 合并：模板实体优先，普通英文词降级 ──────
-    console.log(`[IntentClassifier] extractAllEntities: template=${templateEntities.map(e => e.name).join(',')} | regex=${entities.map(e => e.name).slice(0, 10).join(',')}...`)
-    const COMMON_WORDS = new Set([
-      'the', 'and', 'for', 'that', 'this', 'with', 'from', 'have', 'been',
-      'not', 'but', 'are', 'was', 'were', 'will', 'would', 'could', 'should',
-      'here', 'there', 'what', 'when', 'where', 'which', 'who', 'how', 'why',
-      'can', 'may', 'might', 'shall', 'must', 'need', 'dare', 'ought', 'used',
-      'class', 'style', 'type', 'name', 'page', 'size', 'line', 'code', 'file',
-      'data', 'time', 'year', 'good', 'best', 'long', 'high', 'low', 'old', 'new',
-      'unit', 'test', 'view', 'form', 'item', 'list', 'text', 'value', 'range',
-    ])
-
-    const highPriority = templateEntities
-    const normal: Entity[] = []
-    const low: Entity[] = []
-
-    for (const entity of entities) {
-      if (COMMON_WORDS.has(entity.name.toLowerCase())) {
-        low.push(entity)
-      } else {
-        normal.push(entity)
-      }
-    }
-
-    return [...highPriority, ...normal, ...low]
-  }
-
-  /**
    * 从消息中提取代码实体
-   *
-   * 优先级：组件 > 符号 > 文件
    */
   private extractEntity(message: string): Entity | null {
-    // 1. Element UI 组件：<el-button>
+    // Element UI 组件
     const elMatch = message.match(/<(el-[a-z-]+)/)
-    if (elMatch) {
-      return { type: 'component', name: elMatch[1], raw: elMatch[0] }
-    }
+    if (elMatch) return { type: 'component', name: elMatch[1], raw: elMatch[0] }
 
-    // 2. PascalCase 组件：<Toolbar />
+    // PascalCase 组件
     const tagMatch = message.match(/<([A-Z][A-Za-z0-9]+)/)
-    if (tagMatch) {
-      return { type: 'component', name: tagMatch[1], raw: tagMatch[0] }
-    }
+    if (tagMatch) return { type: 'component', name: tagMatch[1], raw: tagMatch[0] }
 
-    // 3. 文件路径
+    // 文件路径
     const fileMatch = message.match(/[\w\-/]+\.(?:ts|tsx|js|jsx|vue|css|scss)/)
-    if (fileMatch) {
-      return { type: 'file', name: fileMatch[0], raw: fileMatch[0] }
-    }
+    if (fileMatch) return { type: 'file', name: fileMatch[0], raw: fileMatch[0] }
 
-    // 4. camelCase / PascalCase 标识符
+    // camelCase / PascalCase 标识符
     const identifierMatch = message.match(/\b([a-z][a-zA-Z0-9]*([A-Z][a-zA-Z0-9]+)+)\b/)
-    if (identifierMatch) {
-      return { type: 'symbol', name: identifierMatch[1], raw: identifierMatch[0] }
-    }
+    if (identifierMatch) return { type: 'symbol', name: identifierMatch[1], raw: identifierMatch[0] }
 
-    // 5. 单个 PascalCase（可能是组件也可能是符号，统一当符号处理）
+    // 单个 PascalCase
     const pascalMatch = message.match(/\b([A-Z][a-zA-Z0-9]{2,})\b/)
-    if (pascalMatch) {
-      return { type: 'symbol', name: pascalMatch[1], raw: pascalMatch[0] }
-    }
+    if (pascalMatch) return { type: 'symbol', name: pascalMatch[1], raw: pascalMatch[0] }
 
-    // 6. 单个英文标识符（长度 >= 3）
+    // 英文标识符
     const wordMatch = message.match(/\b([a-zA-Z_][a-zA-Z0-9_]{2,})\b/)
-    if (wordMatch) {
-      return { type: 'symbol', name: wordMatch[1], raw: wordMatch[0] }
-    }
+    if (wordMatch) return { type: 'symbol', name: wordMatch[1], raw: wordMatch[0] }
 
     return null
-  }
-
-  /**
-   * 第一层：关键词匹配
-   */
-  private matchKeywords(message: string): { oldName: string; newName: string; strength: 'strong' | 'medium' } | null {
-    // 先试强模式
-    for (const pattern of STRONG_RENAME_PATTERNS) {
-      const match = message.match(pattern)
-      if (match && match[1] && match[2]) {
-        return { oldName: match[1], newName: match[2], strength: 'strong' }
-      }
-    }
-
-    // 再试中等模式
-    for (const pattern of MEDIUM_RENAME_PATTERNS) {
-      const match = message.match(pattern)
-      if (match) {
-        // "把 X 改成 Y" → groups[1]=X, groups[2]=Y
-        if (match[1] && match[2]) {
-          return { oldName: match[1], newName: match[2], strength: 'medium' }
-        }
-        // "改成 Y"（没有 oldName）→ 需要从上下文推断，暂不支持
-      }
-    }
-
-    return null
-  }
-
-  /**
-   * 第二层：Entity Resolution
-   */
-  private async resolveEntity(rootPath: string, name: string): Promise<{
-    found: boolean
-    count: number
-    symbols: Array<{ id: number; name: string; kind: string; file: string; line: number }>
-  }> {
-    // 确保 CodeRuntime 已恢复
-    this.codeRuntime.setRootPath(rootPath)
-
-    const result = await this.codeRuntime.search({ type: 'findSymbol', name })
-    if (!result.success || !Array.isArray(result.data) || result.data.length === 0) {
-      return { found: false, count: 0, symbols: [] }
-    }
-
-    const symbols = (result.data as any[]).map((s) => ({
-      id: s.id,
-      name: s.name,
-      kind: s.kind,
-      file: s.file_path,
-      line: s.line,
-    }))
-
-    return { found: true, count: symbols.length, symbols }
-  }
-
-  /**
-   * 第三层：目标名字验证
-   */
-  private validateTarget(name: string): boolean {
-    return VALID_IDENTIFIER.test(name)
-  }
-
-  /**
-   * 计算 confidence 并生成结果
-   */
-  private computeConfidence(
-    strength: 'strong' | 'medium',
-    symbolResult: { found: boolean; count: number; symbols: Array<{ id: number; name: string; kind: string; file: string; line: number }> },
-    targetValid: boolean,
-    oldName: string,
-    newName: string,
-  ): ConfidenceResult {
-    let confidence = 0
-
-    // 基础分：关键词强度
-    confidence += strength === 'strong' ? 0.5 : 0.3
-
-    // Entity Resolution
-    if (symbolResult.found) {
-      confidence += 0.3
-    } else {
-      // 符号不在索引中，降分
-      confidence -= 0.2
-    }
-
-    // 目标名字验证
-    if (targetValid) {
-      confidence += 0.2
-    } else {
-      confidence -= 0.3
-    }
-
-    // 歧义检测
-    if (symbolResult.count > 1) {
-      return {
-        type: IntentType.Ambiguous,
-        confidence: Math.max(0, Math.min(1, confidence)),
-        oldName,
-        newName,
-        ambiguousSymbols: symbolResult.symbols,
-        reason: `找到 ${symbolResult.count} 个同名符号 "${oldName}"`,
-      }
-    }
-
-    // 唯一符号
-    if (symbolResult.count === 1 && confidence >= 0.8) {
-      const sym = symbolResult.symbols[0]
-      return {
-        type: IntentType.Rename,
-        confidence: Math.max(0, Math.min(1, confidence)),
-        oldName,
-        newName,
-        symbolId: sym.id,
-        symbolFile: sym.file,
-        symbolLine: sym.line,
-        reason: `唯一符号 "${oldName}" 在 ${sym.file}:${sym.line}，目标 "${newName}" 合法`,
-      }
-    }
-
-    // 符号未找到但关键词匹配
-    if (!symbolResult.found && confidence >= 0.8) {
-      return {
-        type: IntentType.Rename,
-        confidence: Math.max(0, Math.min(1, confidence)),
-        oldName,
-        newName,
-        reason: `符号 "${oldName}" 不在索引中，但关键词明确`,
-      }
-    }
-
-    // confidence 不够
-    return {
-      type: IntentType.AiEdit,
-      confidence: Math.max(0, Math.min(1, confidence)),
-      reason: `confidence ${confidence.toFixed(2)} < 0.8，降级为 AiEdit`,
-    }
   }
 }

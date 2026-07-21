@@ -1,4 +1,4 @@
-import type { Context, ToolResult, LookupSymbolResult, LookupComponentResult, SearchHit, TraceResult } from './types.js'
+import type { Context, ToolResult, LookupSymbolResult, LookupComponentResult, SearchHit, VariableKnowledge } from './types.js'
 
 /**
  * ContextBuilder — 构建结构化上下文
@@ -52,8 +52,18 @@ export class ContextBuilder {
    * 构建最终 Context
    */
   build(): Context {
-    console.log(`[ContextBuilder] build: symbols=${this.context.symbols.length} components=${this.context.components.length} files=${this.context.files.length} searchHits=${this.context.searchHits.length} git=${this.context.git.length}`)
+    const variableCount = this.context.multiKnowledge?.length ?? (this.context.variableKnowledge ? 1 : 0)
+    console.log(`[ContextBuilder] build: symbols=${this.context.symbols.length} components=${this.context.components.length} files=${this.context.files.length} searchHits=${this.context.searchHits.length} git=${this.context.git.length} variables=${variableCount}`)
     return { ...this.context }
+  }
+
+  addVariableKnowledge(knowledge: VariableKnowledge[]): this {
+    if (knowledge.length === 0) return this
+    this.context.variableKnowledge = knowledge[0]
+    if (knowledge.length > 1) {
+      this.context.multiKnowledge = knowledge
+    }
+    return this
   }
 
   /**
@@ -66,6 +76,8 @@ export class ContextBuilder {
       this.context.files.length === 0 &&
       this.context.searchHits.length === 0 &&
       this.context.git.length === 0
+      && !this.context.variableKnowledge
+      && (!this.context.multiKnowledge || this.context.multiKnowledge.length === 0)
     )
   }
 

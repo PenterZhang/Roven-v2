@@ -85,12 +85,21 @@ router.post('/index-sync', async (req, res) => {
     await ensureCodeInit()
     await ensureGitInit()
 
-    await Promise.all([
+    const [codeResult, gitResult] = await Promise.allSettled([
       codeRuntime.index(rootPath),
       gitRuntime.index(rootPath),
     ])
 
-    res.json({ success: true, message: 'Indexing complete' })
+    res.json({
+      success: codeResult.status === 'fulfilled',
+      message: gitResult.status === 'fulfilled' ? 'Indexing complete' : 'Code indexing complete; Git unavailable or failed',
+      code: codeResult.status === 'fulfilled'
+        ? { success: true, state: codeRuntime.getIndexState() }
+        : { success: false, error: codeResult.reason?.message ?? String(codeResult.reason), state: codeRuntime.getIndexState() },
+      git: gitResult.status === 'fulfilled'
+        ? { success: true, state: gitRuntime.getIndexState() }
+        : { success: false, error: gitResult.reason?.message ?? String(gitResult.reason), state: gitRuntime.getIndexState() },
+    })
   } catch (err: any) {
     res.status(500).json({ error: err.message })
   }
@@ -114,8 +123,8 @@ router.post('/query', async (req, res) => {
 
 router.get('/status', (_req, res) => {
   res.json({
-    code: { status: codeRuntime.status, capabilities: codeRuntime.getCapabilities() },
-    git: { status: gitRuntime.status, capabilities: gitRuntime.getCapabilities() },
+    code: { status: codeRuntime.status, state: codeRuntime.getIndexState(), capabilities: codeRuntime.getCapabilities() },
+    git: { status: gitRuntime.status, state: gitRuntime.getIndexState(), capabilities: gitRuntime.getCapabilities() },
   })
 })
 

@@ -14,7 +14,7 @@
 export type QueryIntent = 'lookup' | 'investigate' | 'search' | 'compare' | 'verify' | 'explain'
 
 /** 实体类型 */
-export type EntityType = 'symbol' | 'component' | 'file' | 'unknown'
+export type EntityType = 'symbol' | 'component' | 'file' | 'semantic-entity' | 'ui-label' | 'unknown'
 
 /** 提取的实体 */
 export interface Entity {
@@ -24,6 +24,44 @@ export interface Entity {
   raw?: string
 }
 
+/** 问题信息层：先分清用户到底问了什么，再进入证据链 */
+export type QuestionInfoLayerType =
+  | 'core-question'
+  | 'code-surface'
+  | 'user-symptom'
+  | 'heuristic'
+  | 'scope'
+  | 'raw-context'
+
+export interface QuestionInfoLayer {
+  type: QuestionInfoLayerType
+  title: string
+  content: string
+}
+
+export interface QuestionSubtask {
+  id: string
+  question: string
+  kind: 'code-check' | 'data-source' | 'value-flow' | 'semantic-check'
+  priority: 'primary' | 'supporting'
+  entities: string[]
+}
+
+export interface QuestionPlan {
+  raw: string
+  /** 稳定锚点：后续所有证据和回答都必须服务这个问题 */
+  coreQuestion: string
+  intent: QueryIntent
+  taskCount: number
+  focus: 'unit-value-mismatch' | 'value-wrong' | 'source-unknown' | 'code-check' | 'general'
+  answerMode: 'code-first' | 'evidence-first'
+  entities: Entity[]
+  templateExpressions: string[]
+  informationLayers: QuestionInfoLayer[]
+  subtasks: QuestionSubtask[]
+  constraints: string[]
+}
+
 /** IntentClassifier 输出 */
 export interface IntentResult {
   intent: QueryIntent
@@ -31,6 +69,8 @@ export interface IntentResult {
   entity?: Entity
   /** 多实体追踪（investigate 意图） */
   entities?: Entity[]
+  /** 问题拆解结果：核心问题、信息层、实体优先级 */
+  questionPlan?: QuestionPlan
   /** 分类依据（调试用） */
   reason?: string
 }
@@ -122,7 +162,7 @@ export interface TraceResult {
 /** 函数解析状态 — 用于 closure contract */
 export type ResolutionStatus = 'RESOLVED' | 'PARTIAL' | 'UNRESOLVED'
 
-/** 双链路证据节点 */
+/** Runtime 事实节点（兼容旧 dataFlow / semanticFlow 字段） */
 export interface EvidenceFlowNode {
   /** 节点在链路中的语义角色 */
   role: 'definition' | 'source' | 'assignment' | 'transform' | 'consumer' | 'display' | 'symptom'
@@ -136,18 +176,26 @@ export interface EvidenceFlowNode {
   context?: string
   /** 原始代码片段，只作为证据，不作为分析结论 */
   code?: string
+  /** Runtime 按需读取的完整函数体，仅供 Semantic Kernel 内部压缩，禁止直接渲染到 Prompt */
+  functionBody?: string
   /** 面向 compiler 的短说明 */
   note?: string
   /** 函数解析状态（仅 transform 角色有意义） */
   resolution?: ResolutionStatus
+  /** 已解析转换函数的符号名，避免从函数体内层调用反推 callee */
+  transformName?: string
+  /** 证据置信等级 */
+  confidence?: EvidenceConfidence
 }
 
-/** 双链路闭环缺口，供 Feedback / Retrieval 使用 */
+/** 信息闭环缺口，供 Feedback / Retrieval 使用 */
 export interface EvidenceGap {
   target: string
   kind: 'missing-data-source' | 'missing-transform' | 'missing-semantic' | 'missing-evidence'
   reason: string
   retrievalHint: string
+  /** 精准结构化契约（ContractExtractor 产出） */
+  contract?: Contract
 }
 
 /**
@@ -198,10 +246,10 @@ export interface VariableKnowledge {
   /** 补充信息：其他读取点数量 */
   otherReadsCount?: number
 
-  /** Data Flow Chain：代码/变量真实执行路径 */
+  /** 代码/变量真实执行路径 */
   dataFlow?: EvidenceFlowNode[]
 
-  /** Semantic Flow Chain：UI / 用户感知 / 症状路径 */
+  /** UI / 用户感知 / 症状路径 */
   semanticFlow?: EvidenceFlowNode[]
 
   /** 当前证据无法闭环时的检索缺口 */
@@ -279,6 +327,112 @@ export interface ReasoningResult {
   }
 }
 
+// ─── Semantic Kernel ─────────────────────────────────────
+
+/** 证据置信等级 */
+export type EvidenceConfidence = 'confirmed' | 'strong-inference' | 'weak-inference' | 'unknown'
+
+/**
+ * 行为操作的通用类型（不做领域预定义）
+ * Contract Layer 职责是描述未知契约，不是提前知道它是什么
+ */
+export type OperationType = 'unknown-transform' | 'unknown-mapping' | 'unknown'
+
+export interface ContractBehavior {
+  operations: Array<{
+    type: OperationType
+    status: 'resolved' | 'unresolved'
+    detail?: string
+  }>
+  branches: { status: 'resolved' | 'unresolved' }
+  mappings: { status: 'resolved' | 'unresolved' }
+}
+
+export interface ContractParam {
+  name: string
+  status: 'resolved' | 'unresolved'
+  value?: string
+}
+
+/**
+ * 从黑盒 transform 节点提取的结构化语义
+ * roleCandidate 保留多义，不做强定性；Gap Resolver 只能依赖确定事实
+ */
+export interface FunctionSemantic {
+  name: string
+  callSite: { file: string; line: number }
+  callCode: string
+  /** 候选角色列表（不去重，函数名是弱证据） */
+  roleCandidate: string[]
+  /** 强证据：调用点传入的参数 */
+  signatureArgs: string[]
+  calleeBlackBox: boolean
+  /** 结构化契约（描述未知，不预设领域语义） */
+  contract: {
+    input: {
+      params: ContractParam[]
+      paramCount?: { status: 'resolved' | 'unresolved'; value?: number }
+      paramOrder?: { status: 'resolved' | 'unresolved' }
+      paramTypes?: { status: 'resolved' | 'unresolved' }
+    }
+    output: {
+      returnType?: { status: 'resolved' | 'unresolved'; value?: string }
+      returnRange?: { status: 'resolved' | 'unresolved' }
+    }
+    behavior: ContractBehavior
+  }
+  /** 口语化缺口汇总（供 retrieval hint） */
+  unresolvedSummaries: string[]
+}
+
+// ─── Contract Extractor ──────────────────────────────────
+
+/** needVerify 的优先级：critical = 必须解决才能闭合；optional = 不阻塞 */
+export interface ContractNeedVerify {
+  kind: string
+  question: string
+  priority: 'critical' | 'optional'
+}
+
+/** 结构化 Contract 契约（嵌入 EvidenceGap） */
+export interface Contract {
+  function: string
+  roleCandidate: string[]
+  input: {
+    params: ContractParam[]
+    paramCount?: { status: 'resolved' | 'unresolved'; value?: number }
+    paramOrder?: { status: 'resolved' | 'unresolved' }
+    paramTypes?: { status: 'resolved' | 'unresolved' }
+  }
+  output: {
+    returnType?: { status: 'resolved' | 'unresolved'; value?: string }
+    returnRange?: { status: 'resolved' | 'unresolved' }
+  }
+  behavior: ContractBehavior
+  needVerify: ContractNeedVerify[]
+}
+
+// ─── Gap Resolver ────────────────────────────────────────
+
+/** 单个 Gap 的解析结果 */
+export interface GapResolution {
+  gapId: string
+  status: 'OPEN' | 'CLOSED' | 'IRRELEVANT'
+  /** 如果 CLOSED，填入已确认的事实 */
+  resolvedFacts?: Record<string, string>
+  /** 如果 IRRELEVANT，说明为什么当前问题不需要它 */
+  reasonIrrelevant?: string
+}
+
+/** Gap Resolver 输出 */
+export interface GapResolutionResult {
+  resolutions: GapResolution[]
+  /** 未关闭的关键 Gap（影响当前问题结论） */
+  blockingGaps: GapResolution[]
+  /** 已关闭的 Gap */
+  closedGaps: GapResolution[]
+}
+
 // ─── Convergence Engine ──────────────────────────────────
 
 /** 候选原因的强度标记（定性，非数值） */
@@ -300,7 +454,7 @@ export interface ConvergenceCandidate {
   id: string
   /** 根因描述 */
   hypothesis: string
-  /** 支持证据编号（指向 D*/S* 证据） */
+  /** 支持证据编号（指向 D* / S* 证据） */
   evidenceRefs: string[]
   /** 定性强度（不做数值打分） */
   strength: CandidateStrength
@@ -356,7 +510,7 @@ export interface EvidenceNode {
   code?: string
   /** 说明 */
   note?: string
-  /** 原始 D*/S* 编号（如果有） */
+  /** 原始 D* / S* 编号（如果有） */
   originalRef?: string
 }
 
