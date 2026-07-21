@@ -51,6 +51,11 @@ export interface ActionAmbiguous {
 
 export type ActionState = ActionProposal | ActionAmbiguous
 
+export interface DiffRejection {
+  reason: 'parse-failed' | 'validation-failed' | 'detection-error'
+  errors: string[]
+}
+
 // ─── 消息 & 对话 ───
 
 export interface Message {

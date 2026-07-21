@@ -1,3 +1,5 @@
+import type { ActionState } from '@/types'
+
 const API_BASE = 'http://localhost:3900/api'
 
 // 对话相关接口
@@ -13,6 +15,7 @@ export interface ApiMessage {
   role: 'user' | 'assistant' | 'system'
   content: string
   thinking?: string | null
+  action?: ActionState
   created_at: string
 }
 
@@ -78,7 +81,7 @@ export const conversationApi = {
   // 添加消息
   addMessage(
     conversationId: string,
-    message: { messageId: string; role: string; content: string; thinking?: string }
+    message: { messageId: string; role: string; content: string; thinking?: string; action?: ActionState | null }
   ): Promise<ApiMessage> {
     return request(`/conversations/${conversationId}/messages`, {
       method: 'POST',
@@ -90,7 +93,7 @@ export const conversationApi = {
   updateMessage(
     conversationId: string,
     messageId: string,
-    data: { content: string; thinking?: string }
+    data: { content?: string; thinking?: string; action?: ActionState | null }
   ): Promise<ApiMessage> {
     return request(`/conversations/${conversationId}/messages/${messageId}`, {
       method: 'PUT',

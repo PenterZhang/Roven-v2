@@ -554,7 +554,7 @@ Expected benefit:
 
 ### AiEdit Current Follow-ups
 
-Status: open follow-up items after the first usable AiEdit / diff baseline.
+Status: first usable AiEdit / diff baseline plus follow-up guardrails.
 
 Current baseline:
 
@@ -562,30 +562,42 @@ Current baseline:
 - CodeRuntime owns the first-pass edit target selection through `server/runtime/runtimes/code/edit/`.
 - LLM should now generate block-replacement unified diffs from runtime-selected targets, not find arbitrary code itself.
 
-Open items:
+Implemented items:
 
 1. `AiEdit-Test-1`: add a minimal regression test set for the edit branch.
-   - Status: not implemented.
-   - Cases to cover: rename, single-line template replacement, multi-file duplicate `watch(() => { getPageSum(); })` removal, catch-block insertion, and function expression replacement.
-   - Reason: these are the currently validated manual scenarios; they should become guardrails before larger edit extraction changes.
+   - Status: implemented on 2026-07-21.
+   - Command: `npm run test:ai-edit`.
+   - Coverage: rename, single-line template replacement, multi-file duplicate `watch(() => { getPageSum(); })` target extraction, catch-block insertion target extraction, function expression target extraction, valid block-replacement diff parsing, insertion-only diff rejection with diagnostics, oversized patch rejection, bare/fenced unified diff detection, and PromptRuntime diff-output gating.
+   - Fixture: `server/runtime/runtimes/code/edit/__fixtures__/report-jingjie-mini/`.
+   - Follow-up from test results: template/style edit targets now use single-line target snippets to avoid leaking into `<script setup>`, and natural-language function/method names plus simple comparison expressions are extracted as anchors.
 
 2. `AiEdit-Error-1`: surface concrete DiffEngine rejection reasons to the UI.
-   - Status: not implemented.
-   - Current behavior: invalid diffs are stripped and replaced with a generic "未通过校验" message.
-   - Desired behavior: show actionable reasons such as insertion-only hunk, empty `oldText`, too-large patch, or old text not found.
+   - Status: implemented on 2026-07-21.
+   - Backend: `DiffEngine.parseUnifiedDiffWithDiagnostics()` returns parse/apply errors; chat SSE emits `diffRejection` when a diff is present but cannot become an ActionProposal.
+   - Frontend: `streamChat` and `chatStore` preserve `diffRejection`; invalid raw diffs are stripped and replaced with a message that includes rejection type and the first concrete errors.
+   - Current examples: insertion-only hunk, empty `oldText`, oversized patch, old text not found, and no applicable patch.
 
 3. `PromptRuntime-1`: implement deterministic dynamic prompt selection.
-   - Status: proposed, wait until the edit regression baseline is stable.
-   - Current behavior: prompt sections are reduced but still manually gated in `chat.ts`.
-   - Desired behavior: a rule-based `TaskProfile -> Prompt Skill Runtime -> selected prompt sections` path, without letting the LLM choose prompt skills.
+   - Status: implemented first pass on 2026-07-21.
+   - Runtime: `server/runtime/planner/promptRuntime.ts`.
+   - Behavior: `chat.ts` now collects runtime/planner context, then calls deterministic `buildChatPromptRuntime()`.
+   - Selection rule: `diff-output` is included only when CodeRuntime has located edit targets; lookup/planner context and edit context are separate prompt sections.
+   - Boundary: this is a minimal rule-based runtime, not an LLM-selected skill system.
+
+4. `AiEdit-Persist-1`: persist ActionProposal metadata with messages.
+   - Status: implemented on 2026-07-21.
+   - Symptom: valid generated diffs were stripped to the fallback text `已生成修改建议。`, but the diff card disappeared after message reload because `message.action` only lived in frontend memory.
+   - Backend: `messages.action` JSON column is added through startup migration; conversation message add/update/get now round-trip parsed action metadata.
+   - Frontend: `conversationApi` accepts message action data; `chatStore` saves streamed fix actions, rename/ambiguous actions, and later apply/rollback/cancel status changes.
+   - Additional fix: chat-route runtime rename proposals now use UI-compatible `source: 'rename'` instead of `source: 'runtime'`.
 
 ## Near-Term Priority
 
 Recommended order:
 
-1. `AiEdit-Test-1`: lock the current working manual edit cases into regression tests.
-2. `AiEdit-Error-1`: return and display precise patch rejection reasons.
-3. `PromptRuntime-1`: move prompt selection into a deterministic runtime after edit behavior is stable.
+1. Keep running `npm run test:ai-edit` before changing CodeRuntime edit extraction, DiffEngine parsing, or PromptRuntime selection.
+2. Next improvement candidate: make DiffEngine diagnostics structured error codes instead of display strings if UI needs richer styling/filtering.
+3. Next architecture candidate: move more planner/investigate prompt sections into PromptRuntime after the edit path remains stable.
 
 ## Archived Files
 

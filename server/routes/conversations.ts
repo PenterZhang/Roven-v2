@@ -3,6 +3,22 @@ import db from '../db.js'
 
 const router = Router()
 
+function parseAction(action: string | null | undefined) {
+  if (!action) return undefined
+  try {
+    return JSON.parse(action)
+  } catch {
+    return undefined
+  }
+}
+
+function mapMessage(row: any) {
+  return {
+    ...row,
+    action: parseAction(row.action),
+  }
+}
+
 // 获取所有对话（按更新时间倒序）
 router.get('/', (_req, res) => {
   try {
@@ -35,11 +51,11 @@ router.get('/:id', (req, res) => {
     }
 
     const messages = db.prepare(`
-      SELECT id, role, content, thinking, created_at
+      SELECT id, role, content, thinking, action, created_at
       FROM messages
       WHERE conversation_id = ?
       ORDER BY created_at ASC
-    `).all(id)
+    `).all(id).map(mapMessage)
 
     res.json({ ...conversation, messages })
   } catch (err: any) {
@@ -130,7 +146,7 @@ router.delete('/:id', (req, res) => {
 router.post('/:id/messages', (req, res) => {
   try {
     const { id } = req.params
-    const { messageId, role, content, thinking } = req.body
+    const { messageId, role, content, thinking, action } = req.body
 
     if (!messageId || !role) {
       res.status(400).json({ error: 'messageId and role are required' })
@@ -145,9 +161,9 @@ router.post('/:id/messages', (req, res) => {
     }
 
     db.prepare(`
-      INSERT INTO messages (id, conversation_id, role, content, thinking)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(messageId, id, role, content || '', thinking || null)
+      INSERT INTO messages (id, conversation_id, role, content, thinking, action)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(messageId, id, role, content || '', thinking || null, action ? JSON.stringify(action) : null)
 
     // 更新对话的更新时间
     db.prepare(`
@@ -157,12 +173,12 @@ router.post('/:id/messages', (req, res) => {
     `).run(id)
 
     const message = db.prepare(`
-      SELECT id, role, content, thinking, created_at
+      SELECT id, role, content, thinking, action, created_at
       FROM messages
       WHERE id = ?
     `).get(messageId)
 
-    res.json(message)
+    res.json(mapMessage(message))
   } catch (err: any) {
     res.status(500).json({ error: err.message })
   }
@@ -172,26 +188,38 @@ router.post('/:id/messages', (req, res) => {
 router.put('/:id/messages/:messageId', (req, res) => {
   try {
     const { id, messageId } = req.params
-    const { content, thinking } = req.body
+    const { content, thinking, action } = req.body
 
-    db.prepare(`
-      UPDATE messages
-      SET content = ?, thinking = ?
-      WHERE id = ? AND conversation_id = ?
-    `).run(content, thinking || null, messageId, id)
-
-    const message = db.prepare(`
-      SELECT id, role, content, thinking, created_at
+    const current = db.prepare(`
+      SELECT id, role, content, thinking, action, created_at
       FROM messages
-      WHERE id = ?
-    `).get(messageId)
+      WHERE id = ? AND conversation_id = ?
+    `).get(messageId, id) as any
 
-    if (!message) {
+    if (!current) {
       res.status(404).json({ error: '消息不存在' })
       return
     }
 
-    res.json(message)
+    const nextContent = Object.prototype.hasOwnProperty.call(req.body, 'content') ? content : current.content
+    const nextThinking = Object.prototype.hasOwnProperty.call(req.body, 'thinking') ? (thinking || null) : current.thinking
+    const nextAction = Object.prototype.hasOwnProperty.call(req.body, 'action')
+      ? (action ? JSON.stringify(action) : null)
+      : current.action
+
+    db.prepare(`
+      UPDATE messages
+      SET content = ?, thinking = ?, action = ?
+      WHERE id = ? AND conversation_id = ?
+    `).run(nextContent, nextThinking, nextAction, messageId, id)
+
+    const message = db.prepare(`
+      SELECT id, role, content, thinking, action, created_at
+      FROM messages
+      WHERE id = ?
+    `).get(messageId)
+
+    res.json(mapMessage(message))
   } catch (err: any) {
     res.status(500).json({ error: err.message })
   }

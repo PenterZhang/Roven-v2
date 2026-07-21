@@ -12,6 +12,11 @@ interface Hunk {
   trailingContext: string[] // 尾部上下文行（变更之后的行）
 }
 
+export interface DiffParseResult {
+  patches: FilePatch[]
+  errors: string[]
+}
+
 /** 内部用：带行号提示的 CodeEdit */
 interface InternalEdit extends CodeEdit {
   lineHint: number
@@ -79,14 +84,26 @@ export class DiffEngine {
    * 关键容错：当 LLM 给出的文件路径不对时，用删除行的内容在项目中搜索正确的文件
    */
   async parseUnifiedDiff(text: string): Promise<FilePatch[]> {
+    const result = await this.parseUnifiedDiffWithDiagnostics(text)
+    return result.patches
+  }
+
+  async parseUnifiedDiffWithDiagnostics(text: string): Promise<DiffParseResult> {
+    const errors: string[] = []
     const diffBlocks = this.extractDiffBlocks(text)
     console.log(`[DiffEngine] found ${diffBlocks.length} diff block(s)`)
-    if (diffBlocks.length === 0) return []
+    if (diffBlocks.length === 0) {
+      errors.push('No unified diff block found')
+      return { patches: [], errors }
+    }
 
     const patches: FilePatch[] = []
     for (const block of diffBlocks) {
       const files = this.parseDiffBlock(block)
       console.log(`[DiffEngine] parsed ${files.length} file(s) from diff block`)
+      if (files.length === 0) {
+        errors.push('Unified diff block did not contain any file hunks')
+      }
       for (const { filePath, hunks } of files) {
         console.log(`[DiffEngine] file=${filePath}, hunks=${hunks.length}`)
 
@@ -108,12 +125,13 @@ export class DiffEngine {
             console.log(`[DiffEngine] found correct file: ${actualPath}`)
           } else {
             console.log(`[DiffEngine] no file contains the removed lines, skipping`)
+            errors.push(`${filePath}: file not found and no project file contains the removed lines`)
             continue
           }
         }
 
         // 3. 尝试应用 hunk
-        let modifiedContent = this.applyHunks(originalContent, hunks)
+        let modifiedContent = this.applyHunks(originalContent, hunks, errors, actualPath)
 
         // 4. 应用失败 → 搜索项目找正确文件
         if (modifiedContent === null && searchPattern.length > 0) {
@@ -122,23 +140,24 @@ export class DiffEngine {
           if (found) {
             actualPath = found.path
             originalContent = found.content
-            modifiedContent = this.applyHunks(originalContent, hunks)
+            modifiedContent = this.applyHunks(originalContent, hunks, errors, actualPath)
             console.log(`[DiffEngine] retried with ${actualPath}: ${modifiedContent ? 'OK' : 'FAILED'}`)
           }
         }
 
         if (modifiedContent === null) {
           console.log(`[DiffEngine] applyHunks failed for ${actualPath}`)
+          errors.push(`${actualPath}: diff hunk could not be matched to the current file content`)
           continue
         }
 
         // 计算 CodeEdit（只包含变更行，用于精确 apply）
-        const edits = this.hunksToEdits(hunks)
+        const edits = this.hunksToEdits(hunks, errors, actualPath)
 
         patches.push({ filePath: actualPath, originalContent, modifiedContent, edits })
       }
     }
-    return patches
+    return { patches, errors: Array.from(new Set(errors)) }
   }
 
   /**
@@ -229,24 +248,25 @@ export class DiffEngine {
    * CodeEdit 方案：每个 hunk 只替换变更行（removed → added），
    * 上下文行仅用于定位，不参与替换。从后往前应用避免偏移。
    */
-  private applyHunks(original: string, hunks: Hunk[]): string | null {
+  private applyHunks(original: string, hunks: Hunk[], errors?: string[], filePath = 'diff'): string | null {
     // 1. Hunk → CodeEdit
-    const edits = this.hunksToEdits(hunks)
+    const edits = this.hunksToEdits(hunks, errors, filePath)
     if (edits.length === 0) return null
 
     // 2. 从后往前应用
-    return this.applyEdits(original, edits)
+    return this.applyEdits(original, edits, errors, filePath)
   }
 
   /**
    * 将 Hunk 列表转为 CodeEdit 列表
    * 每个 hunk → 一个 edit：只替换 removedLines → addedLines
    */
-  private hunksToEdits(hunks: Hunk[]): CodeEdit[] {
+  private hunksToEdits(hunks: Hunk[], errors?: string[], filePath = 'diff'): CodeEdit[] {
     const edits: CodeEdit[] = []
     for (const hunk of hunks) {
       if (hunk.removedLines.length === 0) {
         console.warn(`[DiffEngine] insertion-only hunk is not supported yet, skipping (oldStart=${hunk.oldStart})`)
+        errors?.push(`${filePath}: insertion-only hunk is not supported at oldStart=${hunk.oldStart}; replace the full target block instead`)
         continue
       }
       const oldText = hunk.removedLines.join('\n')
@@ -261,12 +281,13 @@ export class DiffEngine {
    * 按 startOffset 从大到小应用 CodeEdit
    * 精确匹配 oldText → 替换为 newText，从后往前避免偏移
    */
-  private applyEdits(content: string, edits: CodeEdit[]): string | null {
+  private applyEdits(content: string, edits: CodeEdit[], errors?: string[], filePath = 'diff'): string | null {
     const positioned: Array<{ edit: CodeEdit; index: number; length: number }> = []
 
     for (const edit of edits) {
       if (edit.oldText.length === 0) {
         console.warn('[DiffEngine] CodeEdit oldText is empty, rejecting insertion edit')
+        errors?.push(`${filePath}: empty oldText edit is not supported`)
         continue
       }
       let idx = content.indexOf(edit.oldText)
@@ -275,6 +296,7 @@ export class DiffEngine {
       }
       if (idx === -1) {
         console.warn(`[DiffEngine] CodeEdit oldText not found, skipping (${edit.oldText.slice(0, 60)}...)`)
+        errors?.push(`${filePath}: oldText not found in current file content`)
         continue
       }
       positioned.push({ edit, index: idx, length: edit.oldText.length })

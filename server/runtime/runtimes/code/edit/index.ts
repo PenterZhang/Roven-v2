@@ -82,8 +82,16 @@ function extractEditAnchors(message: string, filePaths: string[]): string[] {
     addAnchor(anchors, seen, match[0])
   }
 
+  for (const match of source.matchAll(/\b[A-Za-z_$][\w$]*\s*(?:===|!==|==|!=|>=|<=|>|<)\s*(?:"[^"]*"|'[^']*'|`[^`]*`|\d+(?:\.\d+)?|true|false|null|undefined)/g)) {
+    addAnchor(anchors, seen, match[0])
+  }
+
   for (const match of source.matchAll(/\b[A-Za-z_$][\w$]*\s*\([^。\n]{0,160}\)/g)) {
     addAnchor(anchors, seen, match[0])
+  }
+
+  for (const match of source.matchAll(/\b([A-Za-z_$][\w$]*)\s*(?:函数|方法|function)/g)) {
+    addAnchor(anchors, seen, match[1])
   }
 
   for (const match of source.matchAll(/\b[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)+\b/g)) {
@@ -247,8 +255,16 @@ function locateTargetsInFile(relativePath: string, content: string, message: str
           : /\bfunction\b|=>\s*\{/.test(lines[index])
             ? 'function-block'
             : 'line'
-      const start = Math.max(0, index - LINE_CONTEXT_RADIUS)
-      const end = Math.min(lines.length - 1, index + LINE_CONTEXT_RADIUS)
+
+      let start = Math.max(0, index - LINE_CONTEXT_RADIUS)
+      let end = Math.min(lines.length - 1, index + LINE_CONTEXT_RADIUS)
+      if (kind === 'template-line' || kind === 'style-line') {
+        start = index
+        end = index
+      } else if (kind === 'function-block') {
+        start = index
+        end = findBalancedBlockEnd(lines, index, 80)
+      }
       targets.push(makeTarget(relativePath, kind, lines, start, end, [anchor], 0.75, `matched anchor "${anchor}"`))
       break
     }

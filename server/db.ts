@@ -53,6 +53,7 @@ db.exec(`
     role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'system')),
     content TEXT NOT NULL DEFAULT '',
     thinking TEXT,
+    action TEXT,
     created_at TEXT DEFAULT (datetime('now', 'localtime')),
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
   );
@@ -70,5 +71,10 @@ db.exec(`
     value TEXT
   );
 `)
+
+const messageColumns = db.prepare(`PRAGMA table_info(messages)`).all() as Array<{ name: string }>
+if (!messageColumns.some(column => column.name === 'action')) {
+  db.prepare(`ALTER TABLE messages ADD COLUMN action TEXT`).run()
+}
 
 export default db

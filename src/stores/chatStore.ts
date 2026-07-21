@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { Conversation, Message, MessageContent, ContentPart, ActionState } from '@/types'
+import type { Conversation, Message, MessageContent, ContentPart, ActionState, DiffRejection } from '@/types'
 import { streamChat } from '@/utils/streamChat'
 import { conversationApi, actionApi } from '@/utils/api'
 import { saveImageToServer, saveMediaToServer, saveVideoToServer, getMediaUrl, isImageFile, generateMedia, detectImageIntent, detectVideoIntent } from '@/utils/media'
@@ -26,6 +26,21 @@ function containsActionProposalText(text: string): boolean {
   return /```diff\s*\n[\s\S]*?```/g.test(text)
     || /^---\s+[^\n]+\n\+\+\+\s+[^\n]+\n@@/m.test(text)
     || /^\s*\{[\s\S]*?"action"\s*:\s*"replace"[\s\S]*?\}\s*$/g.test(text)
+}
+
+function formatDiffRejection(rejection?: DiffRejection): string {
+  if (!rejection?.errors?.length) {
+    return '生成的修改建议未通过校验，未创建可应用 diff。'
+  }
+
+  const reasonLabel = {
+    'parse-failed': '解析失败',
+    'validation-failed': '安全校验失败',
+    'detection-error': '检测失败',
+  }[rejection.reason] ?? '校验失败'
+  const details = rejection.errors.slice(0, 4).map(error => `- ${error}`).join('\n')
+
+  return `生成的修改建议未通过校验，未创建可应用 diff。\n\n原因：${reasonLabel}\n${details}`
 }
 
 interface ChatState {
@@ -77,6 +92,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 role: m.role,
                 content: m.content,
                 thinking: m.thinking || undefined,
+                action: m.action,
                 timestamp: new Date(m.created_at).getTime(),
               })),
               createdAt: new Date(conv.created_at).getTime(),
@@ -300,6 +316,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
                   : c
               ),
             }))
+            conversationApi.updateMessage(currentId!, assistantMsg.id, {
+              content: `找到 ${intent.ambiguousSymbols!.length} 个同名符号 "${intent.oldName}"`,
+              action: actionState,
+            }).catch(err => console.error('Failed to persist ambiguous action:', err))
             return
           }
 
@@ -337,6 +357,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
                   : c
               ),
             }))
+            conversationApi.updateMessage(currentId!, assistantMsg.id, {
+              content: `重命名 ${intent.oldName} → ${intent.newName}`,
+              action: actionState,
+            }).catch(err => console.error('Failed to persist rename action:', err))
             return
           }
 
@@ -506,6 +530,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     } else {
     // ─── 普通聊天：流式读取 ───
+    let sseAction: ActionState | undefined
+    let sseDiffRejection: DiffRejection | undefined
 
     try {
       const streamOptions = isOnline
@@ -544,9 +570,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }))
       }
 
-      // 接收 SSE 中的 action 元数据（investigate 流程的 diff 提案）
-      let sseAction: ActionState | undefined
-
       for await (const chunk of streamChat(historyMessages, model, streamOptions, abortController.signal, projectPath)) {
         if (chunk.content) {
           finalContent += chunk.content
@@ -558,6 +581,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
         if (chunk.action) {
           sseAction = chunk.action
+        }
+        if (chunk.diffRejection) {
+          sseDiffRejection = chunk.diffRejection
         }
 
         if (rafId === null) {
@@ -597,7 +623,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           ),
         }))
       } else if (projectPath && containsActionProposalText(finalContent)) {
-        finalContent = stripActionProposalText(finalContent, '生成的修改建议未通过校验，未创建可应用 diff。')
+        finalContent = stripActionProposalText(finalContent, formatDiffRejection(sseDiffRejection))
         set((s) => ({
           conversations: s.conversations.map((c) =>
             c.id === currentId
@@ -664,6 +690,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           await conversationApi.updateMessage(currentId!, assistantMsg.id, {
             content: finalContent,
             thinking: finalThinking || undefined,
+            action: sseAction ?? undefined,
           })
         } catch (err) {
           console.error('Failed to update assistant message:', err)
@@ -686,6 +713,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   updateMessageAction: (messageId, action) => {
+    const currentMessage = get().conversations
+      .find((c) => c.id === get().currentId)
+      ?.messages.find((m) => m.id === messageId)
+
     set((s) => ({
       conversations: s.conversations.map((c) =>
         c.id === s.currentId
@@ -698,5 +729,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
           : c
       ),
     }))
+
+    if (get().currentId && currentMessage && typeof currentMessage.content === 'string') {
+      conversationApi.updateMessage(get().currentId!, messageId, {
+        content: currentMessage.content,
+        thinking: currentMessage.thinking,
+        action: action ?? null,
+      }).catch(err => console.error('Failed to persist message action:', err))
+    }
   },
 }))
