@@ -784,7 +784,7 @@ function buildTypedBoundaryFacts(
 
   if (transformFact && sourceContractGaps.length > 0) {
     const target = literal(sourceContractGaps[0].target)
-    const fact = `可推导出的最小判定点：${target} 已进入 ${transformFact.label} 所在的转换/计算链路，但该输入字段的后端/API 业务契约未知；因此当前应优先检查输入契约是否与已确认的转换/计算行为一致。`
+    const fact = `可推导出的最小判定点：${target} 已进入${transformFact.label} 所在链路，但该输入字段的后端/API 业务契约未知；因此当前应优先检查输入契约是否与已确认的转换/计算行为一致。`
     facts.push({
       id: `T${facts.length + 1}`,
       status: 'DERIVED',
