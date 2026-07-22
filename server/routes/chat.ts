@@ -563,7 +563,7 @@ router.post('/', async (req, res) => {
               )
               const diffs = plan.patches.map((patch) => {
                 const snippet = DiffEngine.extractSnippet(patch, 10)
-                return { filePath: patch.filePath, before: snippet.before, after: snippet.after }
+                return { filePath: patch.filePath, before: snippet.before, after: snippet.after, edits: patch.edits }
               })
               const summary = plan.patches.length === 1
                 ? `修改 ${plan.patches[0].filePath}`
@@ -577,8 +577,12 @@ router.post('/', async (req, res) => {
                 type: 'proposal',
                 source: 'rename',
                 planId: plan.id,
+                oldName: renameResult.oldName,
+                newName: renameResult.newName,
                 risk: plan.risk,
                 riskReasons: plan.impact.riskReasons,
+                definitions: plan.impact.definitions,
+                references: plan.impact.references,
                 files: plan.patches.map(p => p.filePath),
                 diffs,
                 status: 'pending',

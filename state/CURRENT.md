@@ -173,13 +173,15 @@ Implemented on 2026-07-20:
 - UI-4: The temporary `fileContext.ts` prompt-injection path was removed. Targeted non-rename edits now start from `CodeRuntime.buildEditContext()`, which returns runtime-selected edit target blocks instead of first-N-line file snippets.
 - UI-5: The generic code-edit prompt no longer advertises internal action JSON / `roven-action` output. JSON replacement and natural-language old/new guessing are disabled in the chat route; only valid unified diffs can become fix proposals.
 - UI-6: `DiffEngine.validatePatches()` now rejects unsafe fix proposals before they reach the UI, including small tasks that accidentally become large/whole-file diffs.
-- UI-7: `DiffEngine` now rejects insertion-only hunks / empty `oldText` edits. This prevents LLM diffs that only add lines from being applied at byte offset 0 and inserting code before `<template>` or the file header.
+- UI-7: `DiffEngine` now rejects empty `oldText` edits and context-free insertion-only hunks. Context-backed insertion-only hunks are normalized into safe replacement edits using surrounding lines plus hunk line hints, so small catch-block insertions can still become applyable proposals without re-opening the file-start insertion bug.
 - UI-8: Code-edit prompts now tell the model that insertions must be represented as replacing the full located target block, not as insertion-only hunks. The chat UI also strips raw diff/action text even when no valid ActionProposal is created, so invalid diffs do not remain as plain assistant text or get persisted.
+- UI-9: Fix-proposal rollback is now idempotent. If the user manually removes an applied fix before pressing rollback, `/api/action/rollback-patches` treats the file as already rolled back instead of returning `Failed to rollback <file>`.
 - AiEdit-1: A first-pass CodeRuntime edit branch lives under `server/runtime/runtimes/code/edit/`. It currently supports explicit file-path extraction plus block/line targets for watch blocks, catch/error blocks, function-ish blocks, template lines, style lines, and generic anchor lines. This is an initial Runtime-owned replacement for the deleted `fileContext.ts`旁路, not a complete semantic edit engine yet.
 - P2-1: ReasoningProtocol now defaults to a compact prompt path built around `MINIMAL EVIDENCE PROTOCOL`. Full evidence context is available with `ROVEN_FULL_REASONING_PROMPT=1`; full debug logging remains gated behind `ROVEN_DEBUG_PROMPT=1`.
 - P2-3: Prompt hard-compact pass reduced the system prompt to short hard rules, removed redundant compact sections, and caps investigate generation with Ollama `num_predict=2048`.
 - P2-2: Field paths in gap/question sections are wrapped as code literals, e.g. `report.tir.*_value`.
 - Rename-1: Vue SFC rename references are now mapped from absolute `.vue` line numbers to `<script>`-relative line indexes before replacement. This fixes rename diffs that found DB references but only patched the definition file.
+- Rename-2: Deterministic rename intent now captures only valid identifiers, including backtick-wrapped names and no-space Chinese phrasing, and ignores trailing punctuation such as `。`. Chat-route rename fallback now emits complete ActionProposal fields.
 
 ## Current Known Issues
 
@@ -567,7 +569,7 @@ Implemented items:
 1. `AiEdit-Test-1`: add a minimal regression test set for the edit branch.
    - Status: implemented on 2026-07-21.
    - Command: `npm run test:ai-edit`.
-   - Coverage: rename, single-line template replacement, multi-file duplicate `watch(() => { getPageSum(); })` target extraction, catch-block insertion target extraction, function expression target extraction, valid block-replacement diff parsing, insertion-only diff rejection with diagnostics, oversized patch rejection, bare/fenced unified diff detection, and PromptRuntime diff-output gating.
+   - Coverage: rename, deterministic rename intent with punctuation/backticks/no-space phrasing, single-line template replacement, multi-file duplicate `watch(() => { getPageSum(); })` target extraction, catch-block insertion target extraction, function expression target extraction, valid block-replacement diff parsing, context-backed insertion-only diff normalization, idempotent rollback after manual fix removal, context-free insertion-only diff rejection with diagnostics, oversized patch rejection, bare/fenced unified diff detection, SkillsRuntime diff-output gating, and diff-rejection-repair selection.
    - Fixture: `server/runtime/runtimes/code/edit/__fixtures__/report-jingjie-mini/`.
    - Follow-up from test results: template/style edit targets now use single-line target snippets to avoid leaking into `<script setup>`, and natural-language function/method names plus simple comparison expressions are extracted as anchors.
 
@@ -578,18 +580,51 @@ Implemented items:
    - Current examples: insertion-only hunk, empty `oldText`, oversized patch, old text not found, and no applicable patch.
 
 3. `PromptRuntime-1`: implement deterministic dynamic prompt selection.
-   - Status: implemented first pass on 2026-07-21.
-   - Runtime: `server/runtime/planner/promptRuntime.ts`.
-   - Behavior: `chat.ts` now collects runtime/planner context, then calls deterministic `buildChatPromptRuntime()`.
-   - Selection rule: `diff-output` is included only when CodeRuntime has located edit targets; lookup/planner context and edit context are separate prompt sections.
-   - Boundary: this is a minimal rule-based runtime, not an LLM-selected skill system.
+   - Status: superseded by `SkillsRuntime-1` on 2026-07-21.
+   - Previous runtime: `server/runtime/planner/promptRuntime.ts`.
+   - Result: the old function remains as a compatibility wrapper, but selection has moved to Runtime-controlled prompt skills.
 
-4. `AiEdit-Persist-1`: persist ActionProposal metadata with messages.
+4. `SkillsRuntime-1`: implement runtime-controlled prompt skill selection.
+   - Status: implemented first pass on 2026-07-21.
+   - Runtime: `server/runtime/skills/`.
+   - Types: `TaskProfile`, `PromptSkillContext`, `PromptSkill`, `SelectedPromptSkill`, and `SkillsRuntimeResult`.
+   - Skills: `core-grounding`, `project-context`, `edit-context`, `lookup-symbol`, `ata-evidence-answer`, `diff-rejection-repair`, and `diff-output`.
+   - Selection rule: `SkillsRuntime` selects skills from `TaskProfile` and runtime context only; the LLM does not choose skills.
+   - Current chat bridge: `server/runtime/planner/promptRuntime.ts` builds a `TaskProfile` and calls `SkillsRuntime`.
+   - Boundary: SkillsRuntime only selects prompt/protocol sections. It must not fetch evidence, execute tools, decide root cause, or perform agentic action planning.
+
+5. `DiffEngine-ContextualInsert-1`: support safe contextual insertion hunks.
+   - Status: implemented on 2026-07-21.
+   - Problem: local models may still emit unified diffs with only `+` additions even after prompt guidance says to replace the full target block; previously these were rejected and produced no ActionProposal.
+   - Fix: if an insertion-only hunk has both leading and trailing context, `DiffEngine` converts it into a normal replacement edit by replacing the surrounding context block with context + added lines + context.
+   - Safety boundary: insertion-only hunks without surrounding context remain rejected, and empty `oldText` edits remain invalid.
+   - Regression: `npm run test:ai-edit` now covers contextual insertion normalization and context-free insertion rejection.
+
+6. `AiEdit-Persist-1`: persist ActionProposal metadata with messages.
    - Status: implemented on 2026-07-21.
    - Symptom: valid generated diffs were stripped to the fallback text `已生成修改建议。`, but the diff card disappeared after message reload because `message.action` only lived in frontend memory.
    - Backend: `messages.action` JSON column is added through startup migration; conversation message add/update/get now round-trip parsed action metadata.
    - Frontend: `conversationApi` accepts message action data; `chatStore` saves streamed fix actions, rename/ambiguous actions, and later apply/rollback/cancel status changes.
    - Additional fix: chat-route runtime rename proposals now use UI-compatible `source: 'rename'` instead of `source: 'runtime'`.
+
+7. `Lookup-ScopedSymbol-1`: prefer symbol lookup over file metadata when a query contains both a file path and a symbol.
+   - Status: implemented on 2026-07-21.
+   - Symptom: `解释一下 src/App.vue 里的 convertBs 是做什么的` was classified as lookup entity `src/App.vue(file)`, so Roven only injected file metadata and answered that it could not see `convertBs` code.
+   - Fix: `IntentClassifier.extractEntity()` now detects file-path-plus-symbol phrasing and returns the scoped symbol, e.g. `convertBs(symbol)`, before the generic file-path rule.
+   - Regression: `npm run test:ai-edit` includes the file-plus-symbol lookup case.
+
+8. `Rename-Deterministic-1`: keep simple rename on the deterministic path.
+   - Status: implemented on 2026-07-21.
+   - Symptom: `把 getReportDate 改成 RequestReportDate`-style tasks should produce a rename diff card before LLM streaming, but identifier parsing could fall back to AiEdit when names were wrapped in backticks, written without spaces, or followed by punctuation.
+   - Fix: deterministic rename patterns now capture identifier tokens instead of `\S+`, so target names remain valid symbols.
+   - Additional guard: chat-route simple rename fallback now emits `oldName`, `newName`, `definitions`, `references`, and `edits` in the SSE ActionProposal.
+   - Regression: `npm run test:ai-edit` covers plain, no-space, and backtick-plus-punctuation rename phrasing.
+
+9. `FixRollback-Idempotent-1`: make fix rollback tolerate manual user cleanup.
+   - Status: implemented on 2026-07-21.
+   - Symptom: after applying a fix proposal, manually deleting the generated change and then pressing rollback returned `Failed to rollback src/App.vue` because the reversed edit could no longer find the already-removed `newText` block.
+   - Fix: `DiffEngine.rollbackEditsToFile()` now first detects whether every edit is already back at its original `oldText` state; if so, it returns success without writing.
+   - Regression: `npm run test:ai-edit` covers normal rollback followed by a no-op/manual-cleanup rollback.
 
 ## Near-Term Priority
 
@@ -597,7 +632,7 @@ Recommended order:
 
 1. Keep running `npm run test:ai-edit` before changing CodeRuntime edit extraction, DiffEngine parsing, or PromptRuntime selection.
 2. Next improvement candidate: make DiffEngine diagnostics structured error codes instead of display strings if UI needs richer styling/filtering.
-3. Next architecture candidate: move more planner/investigate prompt sections into PromptRuntime after the edit path remains stable.
+3. Next architecture candidate: route more planner/investigate prompt sections through `SkillsRuntime` after the edit path remains stable.
 
 ## Archived Files
 

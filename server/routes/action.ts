@@ -352,10 +352,8 @@ router.post('/rollback-patches', async (req, res) => {
     const errors: string[] = []
 
     for (const patch of patches) {
-      // 反转 edits：把 oldText ↔ new互换
-      const reversed = patch.edits.map(e => ({ oldText: e.newText, newText: e.oldText }))
-      const ok = await diffEngine.applyEditsToFile(patch.filePath, reversed)
-      if (!ok) {
+      const result = await diffEngine.rollbackEditsToFile(patch.filePath, patch.edits)
+      if (!result.ok) {
         errors.push(`Failed to rollback ${patch.filePath}`)
       }
     }

@@ -20,6 +20,9 @@ import { QuestionPlanner } from '../planner/questionPlanner.js'
 
 // ─── Deterministic Patterns（第一段）────────────────────────────────
 
+const IDENTIFIER_TOKEN = '`?([a-zA-Z_$][a-zA-Z0-9_$]*)`?'
+const IDENTIFIER_END = '(?![a-zA-Z0-9_$])'
+
 /** 确定性 Action Patterns — 直接返回 intent，confidence = 1.0 */
 const DETERMINISTIC_PATTERNS: Array<{
   intent: 'rename' | 'delete' | 'format' | 'lookup' | 'investigate'
@@ -30,15 +33,15 @@ const DETERMINISTIC_PATTERNS: Array<{
     intent: 'rename',
     patterns: [
       // 显式 rename 指令
-      /^重命名\s+(\S+)\s+(?:为|to|as)\s+(\S+)/i,
-      /^rename\s+(\S+)\s+(?:to|as)\s+(\S+)/i,
-      /^改名\s+(\S+)\s+(?:为|to)\s+(\S+)/i,
+      new RegExp(`^重命名\\s+${IDENTIFIER_TOKEN}\\s*(?:为|to|as)\\s*${IDENTIFIER_TOKEN}${IDENTIFIER_END}`, 'i'),
+      new RegExp(`^rename\\s+${IDENTIFIER_TOKEN}\\s+(?:to|as)\\s+${IDENTIFIER_TOKEN}${IDENTIFIER_END}`, 'i'),
+      new RegExp(`^改名\\s+${IDENTIFIER_TOKEN}\\s*(?:为|to)\\s*${IDENTIFIER_TOKEN}${IDENTIFIER_END}`, 'i'),
       // "把 X 重命名为 Y"
-      /把\s+(\S+)\s+重命名为\s+(\S+)/,
+      new RegExp(`把\\s*${IDENTIFIER_TOKEN}\\s*重命名为\\s*${IDENTIFIER_TOKEN}${IDENTIFIER_END}`),
       // "把 X 改成 Y"（强场景，无歧义）
-      /把\s+(\S+)\s+改成\s+(\S+)/,
+      new RegExp(`把\\s*${IDENTIFIER_TOKEN}\\s*改成\\s*${IDENTIFIER_TOKEN}${IDENTIFIER_END}`),
       // "把 X 改为 Y"
-      /把\s+(\S+)\s+改为\s+(\S+)/,
+      new RegExp(`把\\s*${IDENTIFIER_TOKEN}\\s*改为\\s*${IDENTIFIER_TOKEN}${IDENTIFIER_END}`),
     ],
     extract: (m) => ({ oldName: m[1], newName: m[2] }),
   },
@@ -402,6 +405,13 @@ export class IntentClassifier {
    * 从消息中提取代码实体
    */
   private extractEntity(message: string): Entity | null {
+    // 文件路径 + 符号：例如“解释 src/App.vue 里的 convertBs”
+    // 这类问题的目标通常是路径限定下的符号，而不是文件本身。
+    const scopedSymbolMatch = message.match(/[\w\-/]+\.(?:ts|tsx|js|jsx|vue|css|scss)[\s\S]*?\b([a-z][a-zA-Z0-9]*([A-Z][a-zA-Z0-9]+)+|[A-Z][a-zA-Z0-9]{2,})\b/)
+    if (scopedSymbolMatch) {
+      return { type: 'symbol', name: scopedSymbolMatch[1], raw: scopedSymbolMatch[1] }
+    }
+
     // Element UI 组件
     const elMatch = message.match(/<(el-[a-z-]+)/)
     if (elMatch) return { type: 'component', name: elMatch[1], raw: elMatch[0] }

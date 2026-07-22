@@ -261,20 +261,42 @@ export class DiffEngine {
    * 将 Hunk 列表转为 CodeEdit 列表
    * 每个 hunk → 一个 edit：只替换 removedLines → addedLines
    */
-  private hunksToEdits(hunks: Hunk[], errors?: string[], filePath = 'diff'): CodeEdit[] {
-    const edits: CodeEdit[] = []
+  private hunksToEdits(hunks: Hunk[], errors?: string[], filePath = 'diff'): InternalEdit[] {
+    const edits: InternalEdit[] = []
     for (const hunk of hunks) {
+      const lineHint = Math.max(0, hunk.oldStart - 1)
       if (hunk.removedLines.length === 0) {
-        console.warn(`[DiffEngine] insertion-only hunk is not supported yet, skipping (oldStart=${hunk.oldStart})`)
-        errors?.push(`${filePath}: insertion-only hunk is not supported at oldStart=${hunk.oldStart}; replace the full target block instead`)
+        const oldText = this.buildInsertionAnchorText(hunk)
+        if (!oldText) {
+          console.warn(`[DiffEngine] insertion-only hunk has insufficient context, skipping (oldStart=${hunk.oldStart})`)
+          errors?.push(`${filePath}: insertion-only hunk is not supported without surrounding context at oldStart=${hunk.oldStart}; replace the full target block instead`)
+          continue
+        }
+
+        const beforeContext = hunk.contextLines.slice(-2)
+        const afterContext = hunk.trailingContext.slice(0, 2)
+        const newText = [...beforeContext, ...hunk.addedLines, ...afterContext].join('\n')
+        if (oldText === newText) continue
+        edits.push({ oldText, newText, lineHint })
         continue
       }
+
       const oldText = hunk.removedLines.join('\n')
       const newText = hunk.addedLines.join('\n')
       if (oldText === newText) continue
-      edits.push({ oldText, newText })
+      edits.push({ oldText, newText, lineHint })
     }
     return edits
+  }
+
+  private buildInsertionAnchorText(hunk: Hunk): string | null {
+    if (hunk.addedLines.length === 0) return null
+    if (hunk.contextLines.length === 0 || hunk.trailingContext.length === 0) return null
+
+    const beforeContext = hunk.contextLines.slice(-2)
+    const afterContext = hunk.trailingContext.slice(0, 2)
+    const oldText = [...beforeContext, ...afterContext].join('\n')
+    return oldText.trim().length > 0 ? oldText : null
   }
 
   /**
@@ -290,7 +312,11 @@ export class DiffEngine {
         errors?.push(`${filePath}: empty oldText edit is not supported`)
         continue
       }
-      let idx = content.indexOf(edit.oldText)
+      const lineHint = (edit as Partial<InternalEdit>).lineHint
+      let idx = typeof lineHint === 'number' ? this.findByLine(content, edit.oldText, lineHint) : -1
+      if (idx === -1) {
+        idx = content.indexOf(edit.oldText)
+      }
       if (idx === -1) {
         idx = this.findFuzzy(content, edit.oldText)
       }
@@ -326,6 +352,48 @@ export class DiffEngine {
     if (result === null) return false
     await fs.writeFile(path.resolve(this.rootPath, filePath), result, 'utf-8')
     return true
+  }
+
+  async rollbackEditsToFile(filePath: string, edits: CodeEdit[]): Promise<{ ok: boolean; changed: boolean; alreadyRolledBack: boolean }> {
+    const content = await this.readFile(filePath)
+    if (content === null) return { ok: false, changed: false, alreadyRolledBack: false }
+
+    if (this.isAlreadyRolledBack(content, edits)) {
+      return { ok: true, changed: false, alreadyRolledBack: true }
+    }
+
+    const reversed = edits.map(e => ({
+      oldText: e.newText,
+      newText: e.oldText,
+      lineHint: (e as Partial<InternalEdit>).lineHint,
+    }))
+    const result = this.applyEdits(content, reversed)
+    if (result !== null) {
+      await fs.writeFile(path.resolve(this.rootPath, filePath), result, 'utf-8')
+      return { ok: true, changed: true, alreadyRolledBack: false }
+    }
+
+    return { ok: false, changed: false, alreadyRolledBack: false }
+  }
+
+  private isAlreadyRolledBack(content: string, edits: CodeEdit[]): boolean {
+    return edits.every((edit) =>
+      this.findEditText(content, edit.oldText, (edit as Partial<InternalEdit>).lineHint) !== -1 &&
+      this.findEditText(content, edit.newText, (edit as Partial<InternalEdit>).lineHint) === -1
+    )
+  }
+
+  private findEditText(content: string, text: string, lineHint?: number): number {
+    if (text.length === 0) return -1
+    if (typeof lineHint === 'number') {
+      const byLine = this.findByLine(content, text, lineHint)
+      if (byLine !== -1) return byLine
+    }
+
+    const exact = content.indexOf(text)
+    if (exact !== -1) return exact
+
+    return this.findFuzzy(content, text)
   }
 
   /**

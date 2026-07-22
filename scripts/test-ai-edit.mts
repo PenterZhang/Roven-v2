@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { DiffEngine } from '../server/runtime/actions/diffEngine.ts'
 import { containsUnifiedDiff } from '../server/runtime/actions/diffDetection.ts'
+import { IntentClassifier } from '../server/runtime/actions/intentClassifier.ts'
 import { RenameEngine } from '../server/runtime/actions/renameEngine.ts'
 import { buildChatPromptRuntime } from '../server/runtime/planner/promptRuntime.ts'
 import { buildCodeEditContext } from '../server/runtime/runtimes/code/edit/index.ts'
@@ -129,7 +131,7 @@ test('DiffEngine parses valid block-replacement diff', async () => {
   assert.equal(engine.validatePatches(patches).ok, true)
 })
 
-test('DiffEngine rejects insertion-only diff instead of inserting at file start', async () => {
+test('DiffEngine converts contextual insertion-only diff into a replacement edit', async () => {
   const engine = new DiffEngine(fixtureRoot)
   const diff = `--- a/src/App.vue
 +++ b/src/App.vue
@@ -140,8 +142,57 @@ test('DiffEngine rejects insertion-only diff instead of inserting at file start'
      })`
 
   const parsed = await engine.parseUnifiedDiffWithDiagnostics(diff)
+  assert.equal(parsed.patches.length, 1)
+  assert.equal(parsed.patches[0].filePath, 'src/App.vue')
+  assert.equal(parsed.patches[0].edits.length, 1)
+  assert.ok(parsed.patches[0].edits[0].oldText.length > 0)
+  assert.match(parsed.patches[0].modifiedContent, /isNotData\.value = true/)
+  assert.match(parsed.patches[0].modifiedContent, /loading\.value = false/)
+  assert.equal(engine.validatePatches(parsed.patches).ok, true)
+})
+
+test('DiffEngine rollback is idempotent when fix was already removed manually', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'roven-ai-edit-'))
+  try {
+    const filePath = 'src/App.vue'
+    await fs.mkdir(path.join(tempRoot, 'src'), { recursive: true })
+
+    const original = `        }).catch( err =>{
+            console.log(err)
+        })`
+    const applied = `        }).catch( err =>{
+            console.log(err)
+            isNotData.value = true
+            loading.value = false
+        })`
+    const edits = [{ oldText: original, newText: applied }]
+    const absPath = path.join(tempRoot, filePath)
+    const engine = new DiffEngine(tempRoot)
+
+    await fs.writeFile(absPath, applied, 'utf-8')
+    const changedRollback = await engine.rollbackEditsToFile(filePath, edits)
+    assert.deepEqual(changedRollback, { ok: true, changed: true, alreadyRolledBack: false })
+    assert.equal(await fs.readFile(absPath, 'utf-8'), original)
+
+    const noOpRollback = await engine.rollbackEditsToFile(filePath, edits)
+    assert.deepEqual(noOpRollback, { ok: true, changed: false, alreadyRolledBack: true })
+    assert.equal(await fs.readFile(absPath, 'utf-8'), original)
+  } finally {
+    await fs.rm(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('DiffEngine rejects context-free insertion-only diff', async () => {
+  const engine = new DiffEngine(fixtureRoot)
+  const diff = `--- a/src/App.vue
++++ b/src/App.vue
+@@ -18,0 +18,2 @@
++        isNotData.value = true
++        loading.value = false`
+
+  const parsed = await engine.parseUnifiedDiffWithDiagnostics(diff)
   assert.equal(parsed.patches.length, 0)
-  assert.ok(parsed.errors.some(error => error.includes('insertion-only hunk is not supported')))
+  assert.ok(parsed.errors.some(error => error.includes('without surrounding context')))
 })
 
 test('DiffEngine validation rejects oversized patches', () => {
@@ -180,7 +231,7 @@ test('PromptRuntime selects diff-output only when edit target context exists', (
     plannerPrompt: 'lookup context',
     includeDiffOutput: false,
   })
-  assert.deepEqual(lookupPrompt.selectedSkills, ['core-grounding', 'project-context', 'planner-context'])
+  assert.deepEqual(lookupPrompt.selectedSkills, ['core-grounding', 'project-context', 'lookup-symbol'])
   assert.doesNotMatch(lookupPrompt.content, /unified diff/)
 
   const editPrompt = buildChatPromptRuntime({
@@ -192,6 +243,63 @@ test('PromptRuntime selects diff-output only when edit target context exists', (
   assert.deepEqual(editPrompt.selectedSkills, ['core-grounding', 'project-context', 'edit-context', 'diff-output'])
   assert.match(editPrompt.content, /unified diff/)
   assert.match(editPrompt.content, /target block/)
+})
+
+test('PromptRuntime selects diff-rejection-repair when rejection context exists', () => {
+  const prompt = buildChatPromptRuntime({
+    projectName: 'demo',
+    projectPath: '/tmp/demo',
+    diffRejectionPrompt: '上一轮 diff 被拒绝：只包含新增行，缺少原始目标块。',
+  })
+
+  assert.deepEqual(prompt.selectedSkills, ['core-grounding', 'project-context', 'diff-rejection-repair'])
+  assert.match(prompt.content, /上一轮 diff 被拒绝/)
+})
+
+test('IntentClassifier prefers scoped symbol over file metadata for file-plus-symbol lookup', async () => {
+  const classifier = new IntentClassifier({} as any)
+  const result = await classifier.classifyQuery('解释一下 src/App.vue 里的 convertBs 是做什么的')
+
+  assert.equal(result.intent, 'lookup')
+  assert.equal(result.entity?.type, 'symbol')
+  assert.equal(result.entity?.name, 'convertBs')
+})
+
+test('IntentClassifier classifies deterministic rename with identifier punctuation', async () => {
+  const apiPath = 'src/utils/api.js'
+  const apiContent = await fs.readFile(path.join(fixtureRoot, apiPath), 'utf-8')
+  const fakeRuntime = {
+    setRootPath() {},
+    async search(query: { type: string; name?: string }) {
+      if (query.type === 'findSymbol' && query.name === 'getReportDate') {
+        return {
+          success: true,
+          data: [{
+            id: 1,
+            name: 'getReportDate',
+            kind: 'function',
+            file_path: apiPath,
+            line: lineNumberOf(apiContent, 'getReportDate'),
+          }],
+        }
+      }
+      return { success: false, data: [] }
+    },
+  }
+  const classifier = new IntentClassifier(fakeRuntime as any)
+
+  for (const message of [
+    '把 getReportDate 改成 RequestReportDate',
+    '把getReportDate改成RequestReportDate',
+    '把 `getReportDate` 改成 `RequestReportDate`。',
+  ]) {
+    const result = await classifier.classify(fixtureRoot, message)
+    assert.equal(result.type, 'rename')
+    assert.equal(result.oldName, 'getReportDate')
+    assert.equal(result.newName, 'RequestReportDate')
+    assert.equal(result.symbolFile, apiPath)
+    assert.equal(result.symbolLine, lineNumberOf(apiContent, 'getReportDate'))
+  }
 })
 
 test('RenameEngine renames definition and indexed Vue references', async () => {
