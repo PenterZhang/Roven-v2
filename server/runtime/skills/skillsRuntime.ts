@@ -2,6 +2,7 @@ import { defaultPromptSkills } from './promptSkills/index.js'
 import type {
   PromptSkill,
   PromptSkillContext,
+  PromptPlacement,
   SelectedPromptSkill,
   SkillsRuntimeResult,
   TaskProfile,
@@ -10,8 +11,13 @@ import type {
 export class SkillsRuntime {
   constructor(private readonly skills: PromptSkill[] = defaultPromptSkills) {}
 
-  select(profile: TaskProfile, context: PromptSkillContext): SelectedPromptSkill[] {
+  select(profile: TaskProfile, context: PromptSkillContext, options: { placement?: PromptPlacement } = {}): SelectedPromptSkill[] {
     return this.skills
+      .filter(skill => {
+        if (!options.placement) return true
+        const placement = skill.placement ?? 'system'
+        return placement === options.placement || placement === 'both'
+      })
       .filter(skill => skill.appliesTo(profile, context))
       .map(skill => ({
         id: skill.id,
@@ -22,13 +28,14 @@ export class SkillsRuntime {
       .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id))
   }
 
-  render(profile: TaskProfile, context: PromptSkillContext): SkillsRuntimeResult {
-    const selected = this.select(profile, context)
+  render(profile: TaskProfile, context: PromptSkillContext, options: { placement?: PromptPlacement } = {}): SkillsRuntimeResult {
+    const selected = this.select(profile, context, options)
     return {
       content: selected.map(skill => skill.content).join('\n\n'),
       selectedSkills: selected.map(skill => skill.id),
       selected,
       profile,
+      placement: options.placement,
     }
   }
 }

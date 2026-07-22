@@ -29,7 +29,7 @@ function containsActionProposalText(text: string): boolean {
 }
 
 function formatDiffRejection(rejection?: DiffRejection): string {
-  if (!rejection?.errors?.length) {
+  if (!rejection?.errors?.length && !rejection?.diagnostics?.length) {
     return '生成的修改建议未通过校验，未创建可应用 diff。'
   }
 
@@ -38,7 +38,13 @@ function formatDiffRejection(rejection?: DiffRejection): string {
     'validation-failed': '安全校验失败',
     'detection-error': '检测失败',
   }[rejection.reason] ?? '校验失败'
-  const details = rejection.errors.slice(0, 4).map(error => `- ${error}`).join('\n')
+  const details = rejection.diagnostics?.length
+    ? rejection.diagnostics.slice(0, 4).map((diagnostic) => {
+        const location = diagnostic.filePath ? `${diagnostic.filePath}: ` : ''
+        const hint = diagnostic.hint ? `\n  建议：${diagnostic.hint}` : ''
+        return `- [${diagnostic.code}] ${location}${diagnostic.message}${hint}`
+      }).join('\n')
+    : rejection.errors.slice(0, 4).map(error => `- ${error}`).join('\n')
 
   return `生成的修改建议未通过校验，未创建可应用 diff。\n\n原因：${reasonLabel}\n${details}`
 }

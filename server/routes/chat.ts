@@ -5,10 +5,11 @@ import { IntentClassifier } from '../runtime/actions/intentClassifier.js'
 import { RenameEngine } from '../runtime/actions/renameEngine.js'
 import { ToolExecutor, ContextBuilder, PromptBuilder } from '../runtime/planner/index.js'
 import { detectProjectMetadata } from '../runtime/planner/metadataDetector.js'
-import { DiffEngine } from '../runtime/actions/diffEngine.js'
+import { DiffEngine, type DiffDiagnostic } from '../runtime/actions/diffEngine.js'
 import { containsUnifiedDiff } from '../runtime/actions/diffDetection.js'
 import { ReasoningProtocol } from '../runtime/planner/reasoningProtocol.js'
 import { buildChatPromptRuntime } from '../runtime/planner/promptRuntime.js'
+import { compileEvidenceRequirements, renderEvidenceRequirementPlan } from '../runtime/planner/evidenceRequirements.js'
 import { IntentType } from '../runtime/actions/types.js'
 import type { LLMCallFn, StreamingLLMCallFn, LLMMessage } from '../runtime/planner/reasoningProtocol.js'
 const router = Router()
@@ -170,6 +171,7 @@ interface ChatMessage {
 interface DiffRejection {
   reason: 'parse-failed' | 'validation-failed' | 'detection-error'
   errors: string[]
+  diagnostics?: DiffDiagnostic[]
 }
 
 interface DiffActionDetection {
@@ -198,6 +200,7 @@ async function detectDiffAction(
         errors: parsed.errors.length > 0
           ? parsed.errors
           : ['DiffEngine could not create any applicable patch from the model output'],
+        diagnostics: parsed.diagnostics,
       },
     }
   }
@@ -205,7 +208,7 @@ async function detectDiffAction(
   const guard = diffEngine.validatePatches(patches)
   if (!guard.ok) {
     console.warn(`[DiffAction] rejected unsafe patch: ${guard.errors.join('; ')}`)
-    return { rejection: { reason: 'validation-failed', errors: guard.errors } }
+    return { rejection: { reason: 'validation-failed', errors: guard.errors, diagnostics: guard.diagnostics } }
   }
 
   const summary = diffEngine.summarize(patches)
@@ -625,18 +628,23 @@ router.post('/', async (req, res) => {
               // ─── investigate：Question Planner → 信息分层证据 → LLM ──
               const questionPlan = intentResult.questionPlan
               const entities = intentResult.entities || [intentResult.entity]
+              const requirementPlan = compileEvidenceRequirements(questionPlan, entities)
               const allKnowledge: any[] = []
+              const tracedEntityNames = new Set<string>()
+              const reasoningEntities = [...entities]
 
               if (questionPlan) {
                 process.stdout.write(`[Planner] core question: ${questionPlan.coreQuestion}\n`)
                 process.stdout.write(`[Planner] information layers: ${questionPlan.informationLayers.map(layer => layer.title).join(', ')}\n`)
               }
-              process.stdout.write(`[Planner] entities to trace: ${entities.map(e => `${e.name}(${e.type})`).join(', ')}\n`)
+              process.stdout.write(`[Planner] explicit entities to trace: ${entities.map(e => `${e.name}(${e.type})`).join(', ')}\n`)
+              process.stdout.write(`[EvidenceRequirement] slots=${renderEvidenceRequirementPlan(requirementPlan)}\n`)
               for (const entity of entities) {
                 if (entity.type === 'semantic-entity' || entity.type === 'ui-label' || entity.type === 'unknown') {
                   process.stdout.write(`[Planner]   ~ ${entity.name} is ${entity.type}; kept as semantic context, not traced as code symbol\n`)
                   continue
                 }
+                tracedEntityNames.add(entity.name)
                 const traceResult = await toolExecutor.trace(entity)
                 if (traceResult.success && traceResult.data) {
                   const traceData = traceResult.data
@@ -653,8 +661,34 @@ router.post('/', async (req, res) => {
                 }
               }
 
+              if (codeRuntime && allKnowledge.length > 0) {
+                const filled = codeRuntime.fillInvestigationRequirements(requirementPlan, allKnowledge)
+                if (filled.notes.length > 0) {
+                  process.stdout.write(`[CodeRuntime] filled evidence slots: ${filled.notes.map(note => `${note.slot}->${note.entity}`).join(', ')}\n`)
+                }
+
+                for (const entity of filled.entities) {
+                  if (tracedEntityNames.has(entity.name)) continue
+                  tracedEntityNames.add(entity.name)
+                  reasoningEntities.push(entity)
+
+                  const traceResult = await toolExecutor.trace(entity)
+                  if (traceResult.success && traceResult.data) {
+                    const traceData = traceResult.data
+                    if (traceData && typeof traceData === 'object' && 'definition' in traceData && (traceData as { definition?: unknown }).definition) {
+                      allKnowledge.push(traceData)
+                      process.stdout.write(`[CodeRuntime]   ✓ ${entity.name} traced from evidence slot (VariableKnowledge)\n`)
+                    } else {
+                      process.stdout.write(`[CodeRuntime]   ~ ${entity.name} slot trace returned lookup result (skipped)\n`)
+                    }
+                  } else {
+                    process.stdout.write(`[CodeRuntime]   ✗ ${entity.name} slot trace failed\n`)
+                  }
+                }
+              }
+
               const t2 = Date.now()
-              process.stdout.write(`[Planner] trace done: ${allKnowledge.length}/${entities.length} entities (${t2 - t1}ms)\n`)
+              process.stdout.write(`[Planner] trace done: ${allKnowledge.length}/${reasoningEntities.length} entities (${t2 - t1}ms)\n`)
 
               if (allKnowledge.length > 0) {
                 const ctxBuilder = new ContextBuilder()
@@ -690,7 +724,7 @@ router.post('/', async (req, res) => {
                 let firstTokenTime = 0
 
                 // 获取模板实体名和 Symbol Map
-                const templateEntityNames = entities.map(e => e.name)
+                const templateEntityNames = reasoningEntities.map(e => e.name)
                 const symbolMapEntries = codeRuntime ? allKnowledge.map(k => ({
                   name: k.name,
                   file: k.definition.file,

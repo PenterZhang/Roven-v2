@@ -16,6 +16,7 @@ import { renderQuestionPlan } from './questionPlanner.js'
 import { extractBlackboxSemantics, extractCoreCodeFromTransforms } from './semanticKernel.js'
 import { extractContractGaps, mergeContractGaps } from './contractExtractor.js'
 import { looksLikeUnitExpression, looksLikeUnitValueMismatchHint } from './domainHeuristics.js'
+import { buildEvidenceGraph, renderEvidenceGraph, type EvidenceGraph } from './evidenceGraph.js'
 
 export interface CompiledEvidenceBlock {
   id: string
@@ -41,6 +42,8 @@ export interface FormattedContext {
   coreExtractions: CoreExtraction[]
   /** 竞争因果空间（ConvergenceEngine 输出） */
   convergence?: ConvergenceResult
+  /** Structured evidence graph used by GapResolver. */
+  evidenceGraph?: EvidenceGraph
   totalTokens: number
   compactTokens: number
   text: string
@@ -79,11 +82,6 @@ interface TypedBoundaryFact {
   boundaryText?: string
   status: 'KNOWN' | 'UNKNOWN' | 'DERIVED'
   evidence?: string
-}
-
-interface CausalPathStep {
-  ref: string
-  label: string
 }
 
 /** Rough token estimate. */
@@ -647,43 +645,6 @@ function buildNextQuestions(gaps: EvidenceGap[]): QuestionCandidate[] {
   return questions.sort((a, b) => b.utility - a.utility)
 }
 
-function buildCausalPath(
-  dataNodes: NumberedNode[],
-  semanticNodes: NumberedNode[],
-  gaps: EvidenceGap[],
-): CausalPathStep[] {
-  const steps: CausalPathStep[] = []
-  const pushNode = (node: NumberedNode | undefined, label: string) => {
-    if (!node) return
-    if (steps.some(step => step.ref === node.evidenceId)) return
-    steps.push({ ref: node.evidenceId, label })
-  }
-
-  pushNode(semanticNodes.find(node => node.role === 'display'), 'UI display / observed surface')
-  pushNode(dataNodes.find(node => node.role === 'definition'), 'tracked value definition')
-  pushNode(dataNodes.find(node => node.role === 'source'), 'external value enters frontend')
-  pushNode(dataNodes.find(node => node.role === 'assignment'), 'value assignment')
-  pushNode(dataNodes.find(node => node.role === 'transform'), 'transform behavior')
-
-  const frontierGap = gaps.find(gap => /业务单位|量纲|单位契约|业务契约|预处理/.test(gap.reason)) ?? gaps[0]
-  if (frontierGap) {
-    steps.push({
-      ref: 'G1',
-      label: `frontier: ${literal(frontierGap.target)} contract`,
-    })
-  }
-
-  return steps
-}
-
-function renderCausalPath(steps: CausalPathStep[]): string {
-  if (steps.length === 0) return ''
-  const parts = ['=====================\nCAUSAL PATH FRONTIER\n=====================']
-  parts.push(steps.map(step => `[${step.ref}] ${step.label}`).join('\n  -> '))
-  parts.push('Only frontier gaps on this path should drive QUESTION REDUCTION.')
-  return parts.join('\n')
-}
-
 function renderQuestionReduction(questions: QuestionCandidate[]): string {
   const parts = ['=====================\nQUESTION REDUCTION\n=====================']
   if (questions.length === 0) {
@@ -940,20 +901,24 @@ function renderMinimalEvidenceProtocol(
     parts.push('HUMAN ANSWER SEED:')
     if (blockingUnknown) {
       const boundaryText = blockingUnknown.boundaryText ?? blockingUnknown.canonicalText
-      parts.push(`- 结论先说: 现在最该查的是 ${boundaryText}。`)
+      parts.push(`结论先说：现在最该查的是 ${boundaryText}。`)
     } else if (derivedBoundary) {
-      parts.push(`- 结论先说: ${derivedBoundary.canonicalText}`)
+      parts.push(`结论先说：${derivedBoundary.canonicalText}`)
     }
     if (derivedBoundary) {
-      parts.push(`- 为什么: ${derivedBoundary.canonicalText}`)
+      parts.push(`为什么：${derivedBoundary.canonicalText}`)
     } else if (knownSupport.length > 0 && blockingUnknown) {
-      parts.push(`- 为什么: 已有证据能确认代码行为，但 ${blockingUnknown.canonicalText}`)
+      parts.push(`为什么：已有证据能确认代码行为，但 ${blockingUnknown.canonicalText}`)
     }
     if (topQuestion) {
-      parts.push(`- 下一步: ${topQuestion.question}`)
+      parts.push(`下一步：${topQuestion.question}`)
     }
     if (minimumEvidence.length > 0) {
-      parts.push(`- 依据: ${minimumEvidence.map(fact => `[${fact.id}] ${fact.canonicalText}${fact.evidence ? ` (${fact.evidence})` : ''}`).join('；')}`)
+      parts.push('依据：')
+      for (const fact of minimumEvidence) {
+        const evidence = fact.evidence ? ` (${fact.evidence})` : ''
+        parts.push(`- [${fact.id}] ${fact.canonicalText}${evidence}`)
+      }
     }
   }
 
@@ -1173,7 +1138,7 @@ export function formatContext(
 
   const closureState = buildClosureState(gaps, coreExtractions)
   const nextQuestions = buildNextQuestions(gaps)
-  const causalPath = buildCausalPath(allDataNodes, allSemanticNodes, gaps)
+  const evidenceGraph = buildEvidenceGraph(allDataNodes, allSemanticNodes, gaps)
   const typedFacts = buildTypedBoundaryFacts(allDataNodes, gaps, coreExtractions)
   const canonicalSymbols = collectCanonicalSymbols(
     allDataNodes,
@@ -1186,8 +1151,8 @@ export function formatContext(
   const typedFactsText = renderTypedBoundaryFacts(typedFacts)
   const canonicalSymbolsText = renderCanonicalSymbols(canonicalSymbols)
   const minimalEvidenceProtocolText = renderMinimalEvidenceProtocol(typedFacts, nextQuestions)
-  const causalPathText = renderCausalPath(causalPath)
-  if (causalPathText) parts.push(causalPathText)
+  const evidenceGraphText = renderEvidenceGraph(evidenceGraph)
+  if (evidenceGraphText) parts.push(evidenceGraphText)
   if (typedFactsText) parts.push(typedFactsText)
   if (canonicalSymbolsText) parts.push(canonicalSymbolsText)
   parts.push(minimalEvidenceProtocolText)
@@ -1216,6 +1181,7 @@ export function formatContext(
     closureState,
     nextQuestions,
     coreExtractions,
+    evidenceGraph,
     totalTokens: estimateTokens(text),
     compactTokens: estimateTokens(compactText),
     text,

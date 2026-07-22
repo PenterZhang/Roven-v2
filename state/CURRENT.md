@@ -164,7 +164,7 @@ Implemented on 2026-07-20:
 - P0-3: GitRuntime now distinguishes `ready`, `unavailable`, and `failed`; non-git projects no longer log Git indexing as complete.
 - P1-1: ContextBuilder now accepts `VariableKnowledge` directly and logs `variables=N`, so investigate logs reflect the actual reasoning context.
 - P1-2: User expectation rules are now rendered as heuristic expectations, not facts.
-- P1-3: EvidenceFormatter now emits compact `CAUSAL PATH FRONTIER`, uses the minimal-evidence answer protocol, and owns canonical symbol rendering through `CANONICAL SYMBOL RENDERING`.
+- P1-3: EvidenceFormatter now emits a structured `EVIDENCE GRAPH FRONTIER`, uses the minimal-evidence answer protocol, and owns canonical symbol rendering through `CANONICAL SYMBOL RENDERING`.
 - P1-4: Generic prompts and evidence formatting no longer hardcode the `report-jingjie` unit-conversion case; domain vocabulary is isolated in `domainHeuristics.ts` as weak routing hints.
 - P1-6: Humanized Answer Presenter first pass adds a `HUMAN ANSWER SEED` and changes open-answer output from protocol-style five sections to user-facing four sections: conclusion first, why, next step, evidence.
 - UI-1: Deleting the current conversation now immediately clears or switches `draftStore` state, including `projectFolder`; deleted conversation project records are also removed from `localStorage` via `removeConversationDraft`.
@@ -176,12 +176,20 @@ Implemented on 2026-07-20:
 - UI-7: `DiffEngine` now rejects empty `oldText` edits and context-free insertion-only hunks. Context-backed insertion-only hunks are normalized into safe replacement edits using surrounding lines plus hunk line hints, so small catch-block insertions can still become applyable proposals without re-opening the file-start insertion bug.
 - UI-8: Code-edit prompts now tell the model that insertions must be represented as replacing the full located target block, not as insertion-only hunks. The chat UI also strips raw diff/action text even when no valid ActionProposal is created, so invalid diffs do not remain as plain assistant text or get persisted.
 - UI-9: Fix-proposal rollback is now idempotent. If the user manually removes an applied fix before pressing rollback, `/api/action/rollback-patches` treats the file as already rolled back instead of returning `Failed to rollback <file>`.
+- UI-10: `DiffEngine` rejection reasons now include structured diagnostics with stable error codes, messages, hints, and optional file/path metadata. Legacy `errors: string[]` is preserved for compatibility.
 - AiEdit-1: A first-pass CodeRuntime edit branch lives under `server/runtime/runtimes/code/edit/`. It currently supports explicit file-path extraction plus block/line targets for watch blocks, catch/error blocks, function-ish blocks, template lines, style lines, and generic anchor lines. This is an initial Runtime-owned replacement for the deleted `fileContext.ts`旁路, not a complete semantic edit engine yet.
+- AiEdit-2: Fix-proposal summary counts now use LCS diff stats instead of same-line index comparison, so small insertions no longer appear as whole-file `+N -N` changes after line offsets shift.
 - P2-1: ReasoningProtocol now defaults to a compact prompt path built around `MINIMAL EVIDENCE PROTOCOL`. Full evidence context is available with `ROVEN_FULL_REASONING_PROMPT=1`; full debug logging remains gated behind `ROVEN_DEBUG_PROMPT=1`.
 - P2-3: Prompt hard-compact pass reduced the system prompt to short hard rules, removed redundant compact sections, and caps investigate generation with Ollama `num_predict=2048`.
 - P2-2: Field paths in gap/question sections are wrapped as code literals, e.g. `report.tir.*_value`.
 - Rename-1: Vue SFC rename references are now mapped from absolute `.vue` line numbers to `<script>`-relative line indexes before replacement. This fixes rename diffs that found DB references but only patched the definition file.
 - Rename-2: Deterministic rename intent now captures only valid identifiers, including backtick-wrapped names and no-space Chinese phrasing, and ignores trailing punctuation such as `。`. Chat-route rename fallback now emits complete ActionProposal fields.
+- Intent-1: Unit/value mismatch questions written as ordinary inline code, e.g. `(isDefaultUnit == 0 ? 'mmol/L' : 'mg/dL')`, now preserve that expression in `QuestionPlanner.coreQuestion` instead of degrading to a generic unit question.
+- Intent-2: Chat UI metadata appended to messages, e.g. `📁 项目：report-jingjie` and standalone `复制`, is stripped before intent/entity extraction so project names do not become fake code entities such as `report` or `jingjie`.
+- Intent-3: Unit/value mismatch planning no longer adds project/business-specific value-side entities. Planner keeps only explicit code anchors from the user question; value-side expansion is handled by evidence requirements plus CodeRuntime.
+- SkillsRuntime-1: AtA investigate prompts are now dynamically selected through `SkillsRuntime` with placement separation: `core-grounding` + `ata-answer-protocol` in system prompt, and `ata-evidence-answer` in user prompt.
+- Output-1: `HUMAN ANSWER SEED` now renders `依据` as a multi-line evidence list instead of compressing `[T1]` / `[T2]` into one semicolon-separated sentence. The AtA answer protocol explicitly requires each evidence item on its own line.
+- EvidenceGraph-1: The old text-shaped `CAUSAL PATH FRONTIER` has been replaced by a structured `EvidenceGraph` with nodes, edges, path gap ids, frontier gap ids, and out-of-scope gap ids. `GapResolver` now uses this graph to decide blocking vs irrelevant gaps when available.
 
 ## Current Known Issues
 
@@ -400,7 +408,7 @@ Current implementation:
 - The rendered layer title is now `启发式期望`.
 - Reasoning constraints explicitly say heuristic expectations are not facts or interface contracts.
 
-### P1-3: Evidence Graph Still Mostly List-Shaped
+### P1-3: Evidence Graph
 
 Status: implemented first pass.
 
@@ -431,9 +439,10 @@ Required change:
 
 Current implementation:
 
-- EvidenceFormatter now renders `CAUSAL PATH FRONTIER`.
-- The path highlights display, assignment/source, transform, and frontier contract gap.
-- Remaining future work: replace heuristic path rendering with a real graph data structure used by GapResolver.
+- EvidenceFormatter now builds and renders `EVIDENCE GRAPH FRONTIER` from a structured `EvidenceGraph`.
+- The graph contains evidence nodes, edges, `pathGapIds`, `frontierGapIds`, and `irrelevantGapIds`.
+- GapResolver uses graph path membership when available, so graph-marked out-of-scope gaps do not block the current answer.
+- Remaining future work: evolve the first-pass in-memory graph into a richer graph that can represent multiple paths and cross-turn retrieval state.
 
 ### P2-1: Token Budget
 
@@ -578,6 +587,7 @@ Implemented items:
    - Backend: `DiffEngine.parseUnifiedDiffWithDiagnostics()` returns parse/apply errors; chat SSE emits `diffRejection` when a diff is present but cannot become an ActionProposal.
    - Frontend: `streamChat` and `chatStore` preserve `diffRejection`; invalid raw diffs are stripped and replaced with a message that includes rejection type and the first concrete errors.
    - Current examples: insertion-only hunk, empty `oldText`, oversized patch, old text not found, and no applicable patch.
+   - Follow-up: implemented structured diagnostics on 2026-07-22; see `DiffEngine-Diagnostics-1`.
 
 3. `PromptRuntime-1`: implement deterministic dynamic prompt selection.
    - Status: superseded by `SkillsRuntime-1` on 2026-07-21.
@@ -588,7 +598,7 @@ Implemented items:
    - Status: implemented first pass on 2026-07-21.
    - Runtime: `server/runtime/skills/`.
    - Types: `TaskProfile`, `PromptSkillContext`, `PromptSkill`, `SelectedPromptSkill`, and `SkillsRuntimeResult`.
-   - Skills: `core-grounding`, `project-context`, `edit-context`, `lookup-symbol`, `ata-evidence-answer`, `diff-rejection-repair`, and `diff-output`.
+   - Skills: `core-grounding`, `project-context`, `edit-context`, `lookup-symbol`, `ata-answer-protocol`, `ata-evidence-answer`, `diff-rejection-repair`, and `diff-output`.
    - Selection rule: `SkillsRuntime` selects skills from `TaskProfile` and runtime context only; the LLM does not choose skills.
    - Current chat bridge: `server/runtime/planner/promptRuntime.ts` builds a `TaskProfile` and calls `SkillsRuntime`.
    - Boundary: SkillsRuntime only selects prompt/protocol sections. It must not fetch evidence, execute tools, decide root cause, or perform agentic action planning.
@@ -626,13 +636,85 @@ Implemented items:
    - Fix: `DiffEngine.rollbackEditsToFile()` now first detects whether every edit is already back at its original `oldText` state; if so, it returns success without writing.
    - Regression: `npm run test:ai-edit` covers normal rollback followed by a no-op/manual-cleanup rollback.
 
+10. `DiffEngine-Diagnostics-1`: add structured diff diagnostics.
+   - Status: implemented on 2026-07-22.
+   - Problem: invalid diff feedback was only a display string, making UI styling, repair prompts, and automated handling depend on brittle text matching.
+   - Backend: `DiffEngine.parseUnifiedDiffWithDiagnostics()` and `validatePatches()` now return `diagnostics` with stable `code`, `message`, `hint`, `severity`, and optional file/path metadata while preserving legacy `errors: string[]`.
+   - Chat bridge: `diffRejection` SSE payload now includes structured diagnostics for parse/apply and validation failures.
+   - Frontend: `DiffRejection` type and rejection formatting display `[CODE]`, file location, message, and hint when diagnostics are available.
+   - Regression: `npm run test:ai-edit` asserts stable codes for context-free insertion-only hunks, no-applicable-edit failures, and oversized patch validation.
+
+11. `AiEdit-SummaryStats-1`: fix misleading proposal change counts.
+   - Status: implemented on 2026-07-22.
+   - Symptom: a two-line insertion in `src/App.vue` could display as `+381 -379` because `DiffEngine.summarize()` compared old/new files by raw line index after insertion shifted every later line.
+   - Fix: summary stats now use `diffLines()` additions/removals, matching the actual semantic diff.
+   - Regression: `npm run test:ai-edit` asserts contextual catch-block insertion summarizes as `1 file, +2 -0`.
+
+12. `SkillsRuntime-AtAProtocol-1`: move investigate answer protocol into Runtime-selected prompt skills.
+   - Status: implemented on 2026-07-22.
+   - Problem: the live investigate path still carried AtA output rules as a hardcoded `SINGLE_SHOT_PROMPT` in `ReasoningProtocol`, outside the Runtime-controlled prompt skill registry.
+   - Fix: added `ata-answer-protocol` prompt skill and changed `ReasoningProtocol.runStreaming()` to build its system prompt through `SkillsRuntime`.
+   - Boundary: this only moves the AtA answer protocol section; EvidenceFormatter still owns evidence/user prompt construction.
+   - Regression: `npm run test:ai-edit` asserts lookup/edit prompts do not include AtA protocol text, while investigate/ata does.
+
+13. `SkillsRuntime-Placement-1`: separate system and user prompt skill placement.
+   - Status: implemented on 2026-07-22.
+   - Problem: prompt skills could be selected, but they had no explicit output placement; this made it hard to route evidence/user context through SkillsRuntime without mixing it into system instructions.
+   - Fix: `PromptSkill` now supports `placement: system | user | both`; `SkillsRuntime.render()` can filter by placement while preserving legacy all-skills rendering when no placement is provided.
+   - Reasoning route: `ReasoningProtocol.runStreaming()` now builds both system prompt and evidence user prompt through `SkillsRuntime`; the user prompt uses `ata-evidence-answer`.
+   - Regression: `npm run test:ai-edit` asserts investigate system prompt selects `core-grounding + ata-answer-protocol`, while investigate user prompt selects only `ata-evidence-answer`.
+
+14. `Intent-InvestigateNoTemplate-1`: keep natural-language unit mismatch questions on investigate route.
+   - Status: implemented on 2026-07-22.
+   - Symptom: `为什么单位判断 (isDefaultUnit == 0 ? 'mmol/L' : 'mg/dL') 和展示数值的量级不一致？` was routed as `lookup-symbol`, so it skipped `ReasoningProtocol` and produced generic medical reasoning instead of AtA evidence-bound output.
+   - Cause: `QuestionPlanner` detected investigate focus, but extracted entities only from `{{ ... }}` template expressions; when entities were empty, `IntentClassifier.classifyQuery()` fell through to generic lookup extraction.
+   - Fix: investigate intent now stays investigate even when template entities are absent, and `IntentClassifier` extracts code identifiers from ordinary code-like text as fallback entities.
+   - Regression: `npm run test:ai-edit` asserts the unit mismatch question without template braces routes to investigate with `isDefaultUnit` as the primary entity.
+
+15. `QuestionPlanner-UnitMismatchExtraction-1`: preserve inline unit expressions and remove UI metadata noise.
+   - Status: implemented on 2026-07-22.
+   - Symptom: after prompt runtime changes, the live unit mismatch path entered `ReasoningProtocol`, but the core question degraded to `为什么单位显示和展示数值的量级不一致？`, entities included fake project-name tokens `report` / `jingjie`, and only `isDefaultUnit` was traced; this produced `gaps=0` and weakened the AtA output.
+   - Fix: `QuestionPlanner` strips chat UI metadata before planning, extracts code-like expressions from backticks and parentheses in addition to `{{ ... }}`, and preserves the inline unit ternary in `coreQuestion`.
+   - Boundary: `QuestionPlanner` must not add hidden value-side business entities such as `bloodSugarRanges` or semantic domain labels such as `TIR`. Those must come from runtime evidence expansion, not planner guesses.
+   - Regression: `npm run test:ai-edit` asserts the project suffix is stripped, `report` / `jingjie` are not entities, the inline expression remains in the core question, and the explicit entity list remains `isDefaultUnit`.
+
+16. `EvidenceRequirement-BoundedExpansion-1`: replace planner entity guessing with AtA proof-slot filling.
+   - Status: implemented on 2026-07-22.
+   - Problem: adding `bloodSugarRanges` / `TIR` directly in `QuestionPlanner` fixed the live `report-jingjie` output but violated the AtA boundary; it made Planner behave like a business-specific related-context expander.
+   - Fix: added `EvidenceRequirementCompiler`, which emits abstract minimum proof slots for `unit-value-mismatch`: `unit-behavior`, `value-side-flow`, and `input-contract`.
+   - Runtime: `CodeRuntime.fillInvestigationRequirements()` fills the `value-side-flow` slot by scanning already-traced anchor evidence for assignment targets that use the explicit anchor. In the report case, `bloodSugarRanges` is discovered from code evidence such as `... = convertBs(isDefaultUnit.value, ...)`, not from planner configuration.
+   - Chat route: investigate logs now distinguish explicit planner anchors from runtime-filled slots:
+     - `[Planner] explicit entities to trace: ...`
+     - `[EvidenceRequirement] slots=...`
+     - `[CodeRuntime] filled evidence slots: value-side-flow->...`
+   - Boundary: this is bounded retrieval, not agentic expansion. It can fill only slots compiled from the current question's minimum proof requirements.
+   - Regression: `npm run test:ai-edit` asserts requirements do not contain `bloodSugarRanges`, `TIR`, or `report.tir`, and that CodeRuntime discovers `bloodSugarRanges` only from anchor usage evidence.
+
+17. `Output-HumanSeedEvidenceList-1`: make AtA evidence presentation readable.
+   - Status: implemented on 2026-07-22.
+   - Symptom: the humanized AtA answer was logically correct, but `依据` compressed `[T1]` and `[T2]` into a single dense line. This made the final UI answer harder to scan even though the evidence chain was correct.
+   - Fix: `EvidenceFormatter` now emits `HUMAN ANSWER SEED` with `依据：` followed by one bullet per evidence item. `ata-answer-protocol` also instructs the model not to compress evidence IDs into one semicolon-separated line.
+   - Boundary: no change to evidence discovery or closure logic. Copy-time filtering of `*` in code literals is a separate UI/clipboard behavior and was not changed here.
+   - Regression: `npm run test:ai-edit` asserts `HUMAN ANSWER SEED` renders `依据` as a multi-line list and does not contain the old `依据: ...；[T2]` compressed shape.
+
+18. `EvidenceGraph-GapResolver-1`: replace heuristic causal frontier text with a structured graph.
+   - Status: implemented first pass on 2026-07-22.
+   - Problem: `CAUSAL PATH FRONTIER` was rendered as a text chain in `EvidenceFormatter`, but `GapResolver` still decided blocking/irrelevant gaps with string heuristics against the core question. This made gap scoping difficult to trust on larger projects.
+   - Fix: added `server/runtime/planner/evidenceGraph.ts` with `EvidenceGraph` nodes, edges, `pathGapIds`, `frontierGapIds`, and `irrelevantGapIds`.
+   - Formatter: `formatContext()` now builds and returns `evidenceGraph`, and renders `EVIDENCE GRAPH FRONTIER` instead of the old heuristic `CAUSAL PATH FRONTIER` section.
+   - Resolver: `resolveGaps()` now accepts an optional graph. When present, path/frontier membership controls blocking gaps, and graph-marked out-of-scope gaps become `IRRELEVANT`.
+   - Protocol: `ReasoningProtocol` passes the graph into `GapResolver` and logs graph node/edge/frontier counts.
+   - Boundary: this is a first-pass graph over the existing numbered evidence nodes; it is not yet a full persistent graph store or a cross-turn retrieval graph.
+   - Regression: `npm run test:ai-edit` asserts off-path gaps such as an unrelated field are graph-marked irrelevant while the actual input-contract frontier remains blocking.
+
 ## Near-Term Priority
 
 Recommended order:
 
 1. Keep running `npm run test:ai-edit` before changing CodeRuntime edit extraction, DiffEngine parsing, or PromptRuntime selection.
-2. Next improvement candidate: make DiffEngine diagnostics structured error codes instead of display strings if UI needs richer styling/filtering.
-3. Next architecture candidate: route more planner/investigate prompt sections through `SkillsRuntime` after the edit path remains stable.
+2. Next architecture candidate: continue routing planner/investigate prompt sections through `SkillsRuntime`, next focusing on moving closed/open gap retrieval sections out of manual `ReasoningProtocol` concatenation.
+3. Next routing candidate: generalize bounded evidence-slot filling beyond the current assignment-target expansion without moving project/business entities back into `QuestionPlanner`.
+4. Next graph candidate: evolve `EvidenceGraph` from first-pass in-memory graph into a richer graph that can represent multiple paths and cross-turn retrieval state.
 
 ## Archived Files
 

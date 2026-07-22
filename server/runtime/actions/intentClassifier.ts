@@ -1,7 +1,7 @@
 import type { CodeRuntime } from '../runtimes/code/index.js'
 import { IntentType, type ConfidenceResult } from './types.js'
 import type { IntentResult, Entity, QuestionPlan } from '../planner/types.js'
-import { QuestionPlanner } from '../planner/questionPlanner.js'
+import { QuestionPlanner, stripUiMessageMetadata } from '../planner/questionPlanner.js'
 
 /**
  * Intent Classifier — 三段式意图路由
@@ -249,27 +249,40 @@ export class IntentClassifier {
    * - classifyQuery() 用于 Chat，只决定是否注入代码上下文
    */
   async classifyQuery(message: string): Promise<IntentResult> {
+    const cleanedMessage = stripUiMessageMetadata(message)
+
     // ── Step 0: QuestionPlanner（用于 investigate 检测）──
-    const questionPlan = QuestionPlanner.plan(message)
-    if (questionPlan.intent === 'investigate' && questionPlan.entities.length > 0) {
+    const questionPlan = QuestionPlanner.plan(cleanedMessage)
+    if (questionPlan.intent === 'investigate') {
+      const entities = questionPlan.entities.length > 0
+        ? questionPlan.entities
+        : this.extractInvestigateEntities(cleanedMessage)
+      if (entities.length === 0) {
+        return {
+          intent: 'investigate',
+          confidence: 0.75,
+          questionPlan,
+          reason: `QuestionPlanner: ${questionPlan.coreQuestion}; no code entity extracted`,
+        }
+      }
       const result: IntentResult = {
         intent: 'investigate',
         confidence: 0.9,
-        entity: questionPlan.entities[0],
-        entities: questionPlan.entities,
+        entity: entities[0],
+        entities,
         questionPlan,
         reason: `QuestionPlanner: ${questionPlan.coreQuestion}`,
       }
-      console.log(`[IntentClassifier] questionPlan: core="${questionPlan.coreQuestion}" entities=${questionPlan.entities.map(e => e.name).join(', ')}`)
+      console.log(`[IntentClassifier] questionPlan: core="${questionPlan.coreQuestion}" entities=${entities.map(e => e.name).join(', ')}`)
       return result
     }
 
     // ── Step 1: 先用 deterministic patterns 检测确定性 intent ──
-    const deterministic = this.matchDeterministic(message)
+    const deterministic = this.matchDeterministic(cleanedMessage)
     if (deterministic) {
       if (deterministic.intent === 'lookup') {
         // "查看 xxx" / "哪里调用了 xxx"
-        const name = deterministic.oldName || extractIdentifier(message)
+        const name = deterministic.oldName || extractIdentifier(cleanedMessage)
         if (name) {
           return {
             intent: 'lookup',
@@ -309,7 +322,7 @@ export class IntentClassifier {
     }
 
     // ── Step 2: 从 {{ }} 提取实体（investigate 专用）──
-    const templateEntities = this.extractTemplateEntities(message)
+    const templateEntities = this.extractTemplateEntities(cleanedMessage)
     if (templateEntities.length > 0) {
       console.log(`[IntentClassifier] template-only entities: ${templateEntities.map(e => e.name).join(', ')}`)
       return {
@@ -323,7 +336,7 @@ export class IntentClassifier {
     }
 
     // ── Step 3: 通用实体提取 ──
-    const entity = this.extractEntity(message)
+    const entity = this.extractEntity(cleanedMessage)
     if (entity) {
       const intent = entity.type === 'component' ? 'lookup' : 'lookup'
       return {
@@ -398,6 +411,48 @@ export class IntentClassifier {
         }
       }
     }
+    return entities
+  }
+
+  private extractInvestigateEntities(message: string): Entity[] {
+    const entities: Entity[] = []
+    const seen = new Set<string>()
+    const jsKeywords = new Set([
+      'true', 'false', 'null', 'undefined', 'return', 'if', 'else', 'for', 'while',
+      'const', 'let', 'var', 'function', 'class', 'import', 'export', 'default',
+      'new', 'this', 'typeof', 'instanceof', 'void', 'delete', 'in', 'of', 'do',
+      'switch', 'case', 'break', 'continue', 'throw', 'try', 'catch', 'finally',
+      'async', 'await', 'yield',
+    ])
+
+    const withoutStrings = message
+      .replace(/[\w\-/]+\.(?:ts|tsx|js|jsx|vue|css|scss)/g, ' ')
+      .replace(/(['"`])(?:\\.|(?!\1)[\s\S])*\1/g, ' ')
+
+    const ids = withoutStrings.match(/\b([a-zA-Z_$][\w]*(?:\.[a-zA-Z_$][\w]*)*)\b/g) || []
+    const scored: Array<{ entity: Entity; score: number }> = []
+
+    for (const id of ids) {
+      const baseName = id.split('.')[0]
+      if (baseName.length < 3 || jsKeywords.has(baseName) || seen.has(baseName)) continue
+      seen.add(baseName)
+
+      const entity = this.extractEntity(baseName)
+      if (!entity) continue
+
+      let score = 0
+      if (/unit/i.test(baseName)) score += 100
+      if (/value|range|data|state|status|result/i.test(baseName)) score += 40
+      if (/[A-Z]/.test(baseName)) score += 20
+      if (message.includes(`${baseName}.value`)) score += 20
+      scored.push({ entity, score })
+    }
+
+    scored.sort((a, b) => b.score - a.score)
+    for (const item of scored.slice(0, 4)) {
+      entities.push(item.entity)
+    }
+
     return entities
   }
 

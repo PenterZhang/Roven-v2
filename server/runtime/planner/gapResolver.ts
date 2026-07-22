@@ -17,6 +17,7 @@
  */
 
 import type { Contract, ContractNeedVerify, EvidenceGap, GapResolution, GapResolutionResult } from './types.js'
+import { gapId, type EvidenceGraph } from './evidenceGraph.js'
 
 // ─── Types ───────────────────────────────────────────────
 
@@ -59,8 +60,13 @@ function extractEntitiesFromQuestion(question: string): Set<string> {
  * Determine if a gap is on the causal path (blocking).
  * A gap is blocking if removing it would break the chain from data source to display.
  */
-function isBlockingGap(gap: EvidenceGap, coreQuestion: string): boolean {
+function isBlockingGap(gap: EvidenceGap, coreQuestion: string, graph?: EvidenceGraph): boolean {
   if (!BLOCKING_KINDS.has(gap.kind)) return false
+
+  const id = gapId(gap)
+  if (graph?.frontierGapIds.includes(id) || graph?.pathGapIds.includes(id)) return true
+  if (graph?.irrelevantGapIds.includes(id)) return false
+  if (graph && graph.gapIds.includes(id)) return false
 
   const target = gap.target.toLowerCase()
   const question = coreQuestion.toLowerCase()
@@ -92,9 +98,14 @@ function isBlockingGap(gap: EvidenceGap, coreQuestion: string): boolean {
  * Critical = must be resolved for the question to be answered.
  * Irrelevant gaps don't affect the conclusion.
  */
-function isCriticalGap(gap: EvidenceGap, coreQuestion: string): boolean {
+function isCriticalGap(gap: EvidenceGap, coreQuestion: string, graph?: EvidenceGraph): boolean {
+  const id = gapId(gap)
+  if (graph?.frontierGapIds.includes(id)) return true
+  if (graph?.pathGapIds.includes(id)) return true
+  if (graph?.irrelevantGapIds.includes(id)) return false
+
   // Blocking gaps are always critical
-  if (isBlockingGap(gap, coreQuestion)) return true
+  if (isBlockingGap(gap, coreQuestion, graph)) return true
 
   // missing-evidence (generic) is low priority
   if (gap.kind === 'missing-evidence') return false
@@ -152,14 +163,16 @@ function areCriticalNeedsResolved(
  * This simplified version: causal path is complete when ALL blocking gaps
  * in the gap list are either CLOSED or IRRELEVANT.
  */
-function isCausalPathComplete(gaps: EvidenceGap[], resolutions: GapResolution[]): boolean {
+function isCausalPathComplete(gaps: EvidenceGap[], resolutions: GapResolution[], graph?: EvidenceGraph): boolean {
   const resolutionMap = new Map(resolutions.map(r => [r.gapId, r]))
 
   for (const gap of gaps) {
     if (!BLOCKING_KINDS.has(gap.kind)) continue
 
-    const gapId = `${gap.target}-${gap.kind}`
-    const res = resolutionMap.get(gapId)
+    const id = gapId(gap)
+    if (graph && !graph.pathGapIds.includes(id) && !graph.frontierGapIds.includes(id)) continue
+
+    const res = resolutionMap.get(id)
     if (!res) continue
 
     // If any blocking gap is OPEN, causal path is incomplete
@@ -187,6 +200,7 @@ export function resolveGaps(
   gaps: EvidenceGap[],
   resolvedFacts: ResolvedFacts,
   coreQuestion: string,
+  graph?: EvidenceGraph,
 ): GapResolutionResult {
   const resolutions: GapResolution[] = []
   const blockingGaps: GapResolution[] = []
@@ -194,15 +208,17 @@ export function resolveGaps(
 
   // First pass: classify each gap
   for (const gap of gaps) {
-    const gapId = `${gap.target}-${gap.kind}`
-    const critical = isCriticalGap(gap, coreQuestion)
-    const blocking = isBlockingGap(gap, coreQuestion)
+    const id = gapId(gap)
+    const critical = isCriticalGap(gap, coreQuestion, graph)
+    const blocking = isBlockingGap(gap, coreQuestion, graph)
 
     if (!critical && !blocking) {
       resolutions.push({
-        gapId,
+        gapId: id,
         status: 'IRRELEVANT',
-        reasonIrrelevant: `缺口（${gap.target}）不在因果路径上，不影响当前问题结论。`,
+        reasonIrrelevant: graph?.irrelevantGapIds.includes(id)
+          ? `缺口（${gap.target}）不在 EvidenceGraph 当前路径上，不影响当前问题结论。`
+          : `缺口（${gap.target}）不在因果路径上，不影响当前问题结论。`,
       })
       continue
     }
@@ -211,14 +227,14 @@ export function resolveGaps(
 
     if (criticalNeedsResolved) {
       resolutions.push({
-        gapId,
+        gapId: id,
         status: 'CLOSED',
         resolvedFacts: { [gap.target]: 'critical-needs-resolved' },
       })
       closedGaps.push(resolutions[resolutions.length - 1])
     } else {
       resolutions.push({
-        gapId,
+        gapId: id,
         status: 'OPEN',
         resolvedFacts: extractCriticalNeeds(gap.contract).length > 0
           ? undefined
@@ -231,7 +247,7 @@ export function resolveGaps(
   // Second pass: check causal path completeness
   // If causal path is incomplete, some "CLOSED" gaps might still allow OPEN to propagate
   // For simplicity: if any OPEN gaps exist on causal path, they block overall closure
-  const causalPathComplete = isCausalPathComplete(gaps, resolutions)
+  const causalPathComplete = isCausalPathComplete(gaps, resolutions, graph)
 
   // Final classification: OPEN if any critical blocking gap is unresolved
   // or if causal path has unresolved gaps

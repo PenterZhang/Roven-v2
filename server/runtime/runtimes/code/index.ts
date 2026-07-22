@@ -17,6 +17,7 @@ import { buildCodeEditContext } from './edit/index.js'
 import type { EditContextResult } from './edit/index.js'
 import { TraversalEngine } from '../../core/traversal.js'
 import type { Entity, EvidenceFlowNode, EvidenceGap, LookupSymbolResult, LookupComponentResult, VariableKnowledge, ResolutionStatus } from '../../planner/types.js'
+import type { EvidenceRequirementPlan } from '../../planner/evidenceRequirements.js'
 
 /**
  * Code Runtime
@@ -542,6 +543,47 @@ export class CodeRuntime implements Runtime {
     return { success: true, data: knowledge }
   }
 
+  fillInvestigationRequirements(
+    requirementPlan: EvidenceRequirementPlan,
+    seedKnowledge: VariableKnowledge[],
+  ): {
+    entities: Entity[]
+    notes: Array<{ slot: string; entity: string; reason: string; from?: string }>
+  } {
+    const entities: Entity[] = []
+    const notes: Array<{ slot: string; entity: string; reason: string; from?: string }> = []
+    const seen = new Set(requirementPlan.explicitEntities.map(entity => entity.name))
+    const anchorNames = requirementPlan.explicitEntities
+      .filter(entity => entity.type === 'symbol')
+      .map(entity => entity.name)
+
+    if (anchorNames.length === 0) return { entities, notes }
+
+    const shouldExpandValueSide = requirementPlan.slots.some(
+      slot => slot.strategy === 'expand-from-anchor-usage' || slot.kind === 'value-side-flow',
+    )
+    if (!shouldExpandValueSide) return { entities, notes }
+
+    for (const knowledge of seedKnowledge) {
+      for (const text of this.collectEvidenceTexts(knowledge)) {
+        for (const target of this.findAssignmentTargetRoots(text, anchorNames)) {
+          if (seen.has(target)) continue
+          seen.add(target)
+
+          entities.push({ type: 'symbol', name: target, raw: target })
+          notes.push({
+            slot: 'value-side-flow',
+            entity: target,
+            reason: 'assignment target found in explicit anchor usage',
+            from: this.compactOneLine(text),
+          })
+        }
+      }
+    }
+
+    return { entities, notes }
+  }
+
   /**
    * 构建 VariableKnowledge（排序后的结构化知识）
    *
@@ -843,6 +885,81 @@ export class CodeRuntime implements Runtime {
     if (!context) return null
     const match = context.match(/^(\w+)\s*\(/)
     return match ? match[1] : null
+  }
+
+  private collectEvidenceTexts(knowledge: VariableKnowledge): string[] {
+    const texts: string[] = []
+    const add = (text?: string) => {
+      if (!text) return
+      const compacted = text.trim()
+      if (compacted) texts.push(compacted)
+    }
+
+    add(knowledge.origin?.expr)
+    add(knowledge.origin?.code)
+    add(knowledge.primaryAssignment?.expr)
+    add(knowledge.primaryAssignment?.code)
+
+    for (const item of knowledge.otherAssignments ?? []) {
+      add(item.expr)
+      add(item.code)
+    }
+
+    for (const item of knowledge.primaryReads ?? []) {
+      add(item.context)
+      add(item.code)
+    }
+
+    for (const item of knowledge.dataFlow ?? []) {
+      add(item.expr)
+      add(item.context)
+      add(item.code)
+    }
+
+    for (const item of knowledge.semanticFlow ?? []) {
+      add(item.context)
+      add(item.code)
+    }
+
+    return [...new Set(texts)]
+  }
+
+  private findAssignmentTargetRoots(text: string, anchorNames: string[]): string[] {
+    const targets: string[] = []
+    const seen = new Set<string>()
+    const ignoredTargets = new Set([
+      'const', 'let', 'var', 'if', 'for', 'while', 'switch', 'return', 'function',
+      'this', 'report', 'res', 'response', 'params', 'query', 'props', 'store',
+      'console',
+    ])
+
+    for (const line of text.split('\n')) {
+      if (!anchorNames.some(anchor => new RegExp(`\\b${this.escapeRegExp(anchor)}\\b`).test(line))) continue
+      if (!/[A-Za-z_$][\w$]*\s*\(/.test(line)) continue
+
+      const matches = line.matchAll(/\b([A-Za-z_$][\w$]*)(?:\.[A-Za-z_$][\w$]*)*\s*=\s*[^=\n]/g)
+      for (const match of matches) {
+        const target = match[1]
+        if (!target || target.length < 3) continue
+        if (ignoredTargets.has(target)) continue
+        if (anchorNames.includes(target)) continue
+        if (seen.has(target)) continue
+
+        seen.add(target)
+        targets.push(target)
+      }
+    }
+
+    return targets
+  }
+
+  private compactOneLine(text: string): string {
+    const compacted = text.replace(/\s+/g, ' ').trim()
+    return compacted.length > 180 ? `${compacted.slice(0, 180)}...` : compacted
+  }
+
+  private escapeRegExp(text: string): string {
+    return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   }
 
   // ─── 事件系统 ─────────────────────────────────────────

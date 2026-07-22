@@ -8,8 +8,15 @@ import { DiffEngine } from '../server/runtime/actions/diffEngine.ts'
 import { containsUnifiedDiff } from '../server/runtime/actions/diffDetection.ts'
 import { IntentClassifier } from '../server/runtime/actions/intentClassifier.ts'
 import { RenameEngine } from '../server/runtime/actions/renameEngine.ts'
+import { CodeRuntime } from '../server/runtime/runtimes/code/index.ts'
+import { buildEvidenceGraph } from '../server/runtime/planner/evidenceGraph.ts'
+import { compileEvidenceRequirements, renderEvidenceRequirementPlan } from '../server/runtime/planner/evidenceRequirements.ts'
+import { formatContext } from '../server/runtime/planner/evidenceFormatter.ts'
+import { resolveGaps } from '../server/runtime/planner/gapResolver.ts'
+import { QuestionPlanner } from '../server/runtime/planner/questionPlanner.ts'
 import { buildChatPromptRuntime } from '../server/runtime/planner/promptRuntime.ts'
 import { buildCodeEditContext } from '../server/runtime/runtimes/code/edit/index.ts'
+import { createTaskProfile, SkillsRuntime } from '../server/runtime/skills/skillsRuntime.ts'
 
 type TestFn = () => void | Promise<void>
 
@@ -149,6 +156,11 @@ test('DiffEngine converts contextual insertion-only diff into a replacement edit
   assert.match(parsed.patches[0].modifiedContent, /isNotData\.value = true/)
   assert.match(parsed.patches[0].modifiedContent, /loading\.value = false/)
   assert.equal(engine.validatePatches(parsed.patches).ok, true)
+  assert.deepEqual(engine.summarize(parsed.patches), {
+    totalFiles: 1,
+    totalAdditions: 2,
+    totalDeletions: 0,
+  })
 })
 
 test('DiffEngine rollback is idempotent when fix was already removed manually', async () => {
@@ -193,6 +205,8 @@ test('DiffEngine rejects context-free insertion-only diff', async () => {
   const parsed = await engine.parseUnifiedDiffWithDiagnostics(diff)
   assert.equal(parsed.patches.length, 0)
   assert.ok(parsed.errors.some(error => error.includes('without surrounding context')))
+  assert.ok(parsed.diagnostics.some(diagnostic => diagnostic.code === 'INSERTION_ONLY_WITHOUT_CONTEXT'))
+  assert.ok(parsed.diagnostics.some(diagnostic => diagnostic.code === 'NO_APPLICABLE_EDITS'))
 })
 
 test('DiffEngine validation rejects oversized patches', () => {
@@ -207,6 +221,7 @@ test('DiffEngine validation rejects oversized patches', () => {
   const guard = engine.validatePatches([patch], { maxChangedRatio: 0.1 })
   assert.equal(guard.ok, false)
   assert.ok(guard.errors.some(error => error.includes('exceeds')))
+  assert.ok(guard.diagnostics.some(diagnostic => diagnostic.code === 'PATCH_RATIO_TOO_HIGH'))
 })
 
 test('diff detector accepts fenced and bare unified diffs', () => {
@@ -256,6 +271,54 @@ test('PromptRuntime selects diff-rejection-repair when rejection context exists'
   assert.match(prompt.content, /上一轮 diff 被拒绝/)
 })
 
+test('SkillsRuntime scopes AtA protocol to investigate tasks', () => {
+  const runtime = new SkillsRuntime()
+  const investigate = runtime.render(createTaskProfile({
+    intent: 'investigate',
+    hasEvidenceContext: true,
+    answerMode: 'ata',
+  }), {})
+  assert.deepEqual(investigate.selectedSkills, ['core-grounding', 'ata-answer-protocol'])
+  assert.match(investigate.content, /MINIMAL EVIDENCE PROTOCOL/)
+  assert.match(investigate.content, /HUMAN ANSWER SEED/)
+
+  const lookup = runtime.render(createTaskProfile({
+    intent: 'lookup',
+    hasPlannerContext: true,
+    answerMode: 'lookup',
+  }), { plannerPrompt: 'lookup context' })
+  assert.doesNotMatch(lookup.content, /HUMAN ANSWER SEED/)
+  assert.doesNotMatch(lookup.content, /任一 closure 为 OPEN/)
+
+  const edit = runtime.render(createTaskProfile({
+    intent: 'edit',
+    hasEditTargets: true,
+    needsCodeChange: true,
+    answerMode: 'diff',
+  }), { editContextPrompt: 'target block' })
+  assert.doesNotMatch(edit.content, /HUMAN ANSWER SEED/)
+  assert.doesNotMatch(edit.content, /任一 closure 为 OPEN/)
+})
+
+test('SkillsRuntime separates investigate system and user prompt placements', () => {
+  const runtime = new SkillsRuntime()
+  const profile = createTaskProfile({
+    intent: 'investigate',
+    hasEvidenceContext: true,
+    answerMode: 'ata',
+  })
+
+  const systemPrompt = runtime.render(profile, { evidencePrompt: 'MINIMAL EVIDENCE PROTOCOL evidence' }, { placement: 'system' })
+  assert.deepEqual(systemPrompt.selectedSkills, ['core-grounding', 'ata-answer-protocol'])
+  assert.match(systemPrompt.content, /AtA 调查回答协议/)
+  assert.doesNotMatch(systemPrompt.content, /MINIMAL EVIDENCE PROTOCOL evidence/)
+
+  const userPrompt = runtime.render(profile, { evidencePrompt: 'MINIMAL EVIDENCE PROTOCOL evidence' }, { placement: 'user' })
+  assert.deepEqual(userPrompt.selectedSkills, ['ata-evidence-answer'])
+  assert.equal(userPrompt.content, 'MINIMAL EVIDENCE PROTOCOL evidence')
+  assert.doesNotMatch(userPrompt.content, /AtA 调查回答协议/)
+})
+
 test('IntentClassifier prefers scoped symbol over file metadata for file-plus-symbol lookup', async () => {
   const classifier = new IntentClassifier({} as any)
   const result = await classifier.classifyQuery('解释一下 src/App.vue 里的 convertBs 是做什么的')
@@ -263,6 +326,182 @@ test('IntentClassifier prefers scoped symbol over file metadata for file-plus-sy
   assert.equal(result.intent, 'lookup')
   assert.equal(result.entity?.type, 'symbol')
   assert.equal(result.entity?.name, 'convertBs')
+})
+
+test('IntentClassifier keeps unit mismatch questions on investigate route without template braces', async () => {
+  const classifier = new IntentClassifier({} as any)
+  const result = await classifier.classifyQuery("为什么单位判断 (isDefaultUnit == 0 ? 'mmol/L' : 'mg/dL') 和展示数值的量级不一致？ 📁 项目：report-jingjie")
+
+  assert.equal(result.intent, 'investigate')
+  assert.equal(result.questionPlan?.focus, 'unit-value-mismatch')
+  assert.equal(result.questionPlan?.coreQuestion, "为什么单位判断 (isDefaultUnit == 0 ? 'mmol/L' : 'mg/dL') 和展示数值的量级不一致？")
+  assert.equal(result.entity?.type, 'symbol')
+  assert.equal(result.entity?.name, 'isDefaultUnit')
+  assert.deepEqual(result.entities?.map(entity => entity.name), ['isDefaultUnit'])
+  assert.ok(!result.entities?.some(entity => entity.name === 'report'))
+  assert.ok(!result.entities?.some(entity => entity.name === 'jingjie'))
+})
+
+test('QuestionPlanner preserves inline unit expression and strips UI project metadata', () => {
+  const plan = QuestionPlanner.plan("为什么单位判断 (isDefaultUnit == 0 ? 'mmol/L' : 'mg/dL') 和展示数值的量级不一致？ 📁 项目：report-jingjie")
+
+  assert.equal(plan.coreQuestion, "为什么单位判断 (isDefaultUnit == 0 ? 'mmol/L' : 'mg/dL') 和展示数值的量级不一致？")
+  assert.deepEqual(plan.entities.map(entity => entity.name), ['isDefaultUnit'])
+  assert.ok(plan.informationLayers.some(layer => (
+    layer.type === 'code-surface' &&
+    layer.content.includes("isDefaultUnit == 0 ? 'mmol/L' : 'mg/dL'")
+  )))
+})
+
+test('EvidenceRequirementCompiler keeps unit mismatch slots abstract', () => {
+  const plan = QuestionPlanner.plan("为什么单位判断 (isDefaultUnit == 0 ? 'mmol/L' : 'mg/dL') 和展示数值的量级不一致？")
+  const requirements = compileEvidenceRequirements(plan, plan.entities)
+
+  assert.equal(renderEvidenceRequirementPlan(requirements), 'unit-behavior,value-side-flow,input-contract')
+  assert.deepEqual(requirements.explicitEntities.map(entity => entity.name), ['isDefaultUnit'])
+  assert.doesNotMatch(JSON.stringify(requirements), /bloodSugarRanges|TIR|report\.tir/)
+})
+
+test('CodeRuntime fills value-side slot from anchor usage evidence', () => {
+  const plan = QuestionPlanner.plan("为什么单位判断 (isDefaultUnit == 0 ? 'mmol/L' : 'mg/dL') 和展示数值的量级不一致？")
+  const requirements = compileEvidenceRequirements(plan, plan.entities)
+  const runtime = Object.create(CodeRuntime.prototype) as CodeRuntime
+
+  const filled = runtime.fillInvestigationRequirements(requirements, [{
+    name: 'isDefaultUnit',
+    kind: 'variable',
+    definition: { file: 'src/App.vue', line: 37 },
+    primaryReads: [{
+      file: 'src/App.vue',
+      line: 310,
+      context: 'read',
+      code: [
+        'bloodSugarRanges.veryHigh = convertBs(isDefaultUnit.value, report.tir.very_high_value);',
+        'bloodSugarRanges.high = convertBs(isDefaultUnit.value, report.tir.high_value);',
+      ].join('\n'),
+    }],
+  } as any])
+
+  assert.deepEqual(filled.entities.map(entity => entity.name), ['bloodSugarRanges'])
+  assert.equal(filled.entities[0].type, 'symbol')
+  assert.equal(filled.notes[0].slot, 'value-side-flow')
+})
+
+test('EvidenceFormatter renders human answer seed evidence as multiline list', () => {
+  const message = "为什么单位判断 (isDefaultUnit == 0 ? 'mmol/L' : 'mg/dL') 和展示数值的量级不一致？"
+  const plan = QuestionPlanner.plan(message)
+  const formatted = formatContext([{
+    name: 'bloodSugarRanges',
+    kind: 'variable',
+    definition: { file: 'src/App.vue', line: 37 },
+    dataFlow: [
+      { role: 'definition', file: 'src/App.vue', line: 37, note: 'bloodSugarRanges' },
+      {
+        role: 'assignment',
+        file: 'src/App.vue',
+        line: 310,
+        expr: 'bloodSugarRanges.high = convertBs(isDefaultUnit.value, report.tir.high_value)',
+        code: 'bloodSugarRanges.high = convertBs(isDefaultUnit.value, report.tir.high_value)',
+      },
+      {
+        role: 'assignment',
+        file: 'src/App.vue',
+        line: 311,
+        expr: 'bloodSugarRanges.low = convertBs(isDefaultUnit.value, report.tir.low_value)',
+        code: 'bloodSugarRanges.low = convertBs(isDefaultUnit.value, report.tir.low_value)',
+      },
+      {
+        role: 'transform',
+        file: 'src/App.vue',
+        line: 310,
+        expr: 'bloodSugarRanges.high = convertBs(isDefaultUnit.value, report.tir.high_value)',
+        code: 'bloodSugarRanges.high = convertBs(isDefaultUnit.value, report.tir.high_value)',
+        functionBody: [
+          'function convertBs(unit,value) {',
+          '  const multiplier = unit == 1 ? 18 : 1;',
+          '  const result = ((value ?? 0) * multiplier).toFixed(unit == 1 ? 0 : 1);',
+          '  return unit == 1 ? Number(result) : result;',
+          '}',
+        ].join('\n'),
+        resolution: 'RESOLVED',
+        transformName: 'convertBs',
+      },
+    ],
+    semanticFlow: [{
+      role: 'display',
+      file: 'src/App.vue',
+      line: 68,
+      code: '{{ bloodSugarRanges.high }}',
+    }],
+  } as any], [], message, ['bloodSugarRanges'], 2200, plan)
+
+  assert.match(formatted.compactText, /HUMAN ANSWER SEED:\n结论先说：/)
+  assert.match(formatted.compactText, /依据：\n- \[T1\][\s\S]*\n- \[T2\]/)
+  assert.doesNotMatch(formatted.compactText, /依据：[^\n]+；\[T2\]/)
+})
+
+test('EvidenceGraph marks off-path gaps irrelevant and keeps frontier gap', () => {
+  const dataNodes = [{
+    evidenceId: 'D1',
+    role: 'assignment',
+    file: 'src/App.vue',
+    line: 310,
+    expr: 'bloodSugarRanges.high = convertBs(isDefaultUnit.value, report.tir.high_value)',
+  }] as any[]
+  const semanticNodes = [{
+    evidenceId: 'S1',
+    role: 'display',
+    file: 'src/App.vue',
+    line: 68,
+    code: '{{ bloodSugarRanges.high }}',
+  }] as any[]
+  const gaps = [
+    {
+      target: 'report.tir.high_value',
+      kind: 'missing-semantic',
+      reason: '业务单位、量纲或预处理契约未知',
+      retrievalHint: 'check backend contract',
+    },
+    {
+      target: 'report.avg_bloodsugar',
+      kind: 'missing-semantic',
+      reason: '没有找到字段业务语义',
+      retrievalHint: 'check unrelated field',
+    },
+  ] as any[]
+
+  const graph = buildEvidenceGraph(dataNodes, semanticNodes, gaps)
+  assert.ok(graph.frontierGapIds.includes('report.tir.high_value-missing-semantic'))
+  assert.ok(graph.irrelevantGapIds.includes('report.avg_bloodsugar-missing-semantic'))
+})
+
+test('GapResolver uses EvidenceGraph path membership for blocking gaps', () => {
+  const gaps = [
+    {
+      target: 'report.tir.high_value',
+      kind: 'missing-semantic',
+      reason: '业务单位、量纲或预处理契约未知',
+      retrievalHint: 'check backend contract',
+    },
+    {
+      target: 'report.avg_bloodsugar',
+      kind: 'missing-semantic',
+      reason: '没有找到字段业务语义',
+      retrievalHint: 'check unrelated field',
+    },
+  ] as any[]
+  const graph = buildEvidenceGraph([{
+    evidenceId: 'D1',
+    role: 'assignment',
+    expr: 'bloodSugarRanges.high = convertBs(isDefaultUnit.value, report.tir.high_value)',
+  }] as any[], [], gaps)
+
+  const result = resolveGaps(gaps, {}, '为什么单位判断和展示数值量级不一致？', graph)
+  assert.deepEqual(result.blockingGaps.map(gap => gap.gapId), ['report.tir.high_value-missing-semantic'])
+  assert.ok(result.resolutions.some(item => (
+    item.gapId === 'report.avg_bloodsugar-missing-semantic' &&
+    item.status === 'IRRELEVANT'
+  )))
 })
 
 test('IntentClassifier classifies deterministic rename with identifier punctuation', async () => {

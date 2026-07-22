@@ -20,6 +20,12 @@ const NON_DOMAIN_IDENTIFIERS = new Set([
   'range', 'normal',
 ])
 
+export function stripUiMessageMetadata(message: string): string {
+  return message
+    .replace(/📁\s*项目[:：][^\n\r]*/g, ' ')
+    .replace(/(?:^|\n)\s*复制\s*(?=\n|$)/g, '\n')
+}
+
 function compact(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
@@ -42,6 +48,45 @@ function extractTemplateExpressions(message: string): string[] {
     if (expr) expressions.push(expr)
   }
   return expressions
+}
+
+function looksLikeInlineCodeExpression(expr: string): boolean {
+  const withoutStrings = stripStringLiterals(expr)
+  return (
+    looksLikeUnitExpression(expr) ||
+    /[=!<>]=|[?:]/.test(withoutStrings) ||
+    /\b[a-zA-Z_$][\w]*(?:\.[a-zA-Z_$][\w]*)+\b/.test(withoutStrings)
+  )
+}
+
+function extractInlineCodeExpressions(message: string): string[] {
+  const expressions: string[] = []
+
+  const backtickMatches = message.matchAll(/`([^`]{3,240})`/g)
+  for (const match of backtickMatches) {
+    const expr = compact(match[1] ?? '')
+    if (expr && looksLikeInlineCodeExpression(expr)) expressions.push(expr)
+  }
+
+  const parenMatches = message.matchAll(/\(([^()\n]{3,240})\)/g)
+  for (const match of parenMatches) {
+    const expr = compact(match[1] ?? '')
+    if (expr && looksLikeInlineCodeExpression(expr)) expressions.push(expr)
+  }
+
+  return expressions
+}
+
+function mergeUnique(items: string[]): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const item of items) {
+    const normalized = normalizeDomainUnitText(compact(item))
+    if (!normalized || seen.has(normalized)) continue
+    seen.add(normalized)
+    result.push(normalized)
+  }
+  return result
 }
 
 function extractCodeSurface(message: string): string {
@@ -153,7 +198,7 @@ function buildInformationLayers(
     layers.push({
       type: 'code-surface',
       title: '代码表层',
-      content: templateExpressions.map(expr => `{{ ${normalizeDomainUnitText(expr)} }}`).join(' | '),
+      content: templateExpressions.map(expr => `\`${normalizeDomainUnitText(expr)}\``).join(' | '),
     })
   }
 
@@ -220,10 +265,14 @@ function buildSubtasks(focus: QuestionPlan['focus'], entities: Entity[]): Questi
 
 export class QuestionPlanner {
   static plan(message: string): QuestionPlan {
-    const normalized = normalizeDomainUnitText(message)
-    const templateExpressions = extractTemplateExpressions(normalized)
-    const entities = extractIdentifiers(templateExpressions, normalized)
+    const cleaned = stripUiMessageMetadata(message)
+    const normalized = normalizeDomainUnitText(cleaned)
+    const templateExpressions = mergeUnique([
+      ...extractTemplateExpressions(normalized),
+      ...extractInlineCodeExpressions(normalized),
+    ])
     const focus = detectFocus(normalized)
+    const entities = extractIdentifiers(templateExpressions, normalized)
     const intent = detectIntent(normalized, focus)
     const coreQuestion = buildCoreQuestion(normalized, focus, templateExpressions)
     const informationLayers = buildInformationLayers(normalized, coreQuestion, templateExpressions)

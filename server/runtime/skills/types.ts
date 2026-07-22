@@ -2,11 +2,14 @@ export type TaskIntent = 'chat' | 'lookup' | 'investigate' | 'edit' | 'rename'
 
 export type AnswerMode = 'plain' | 'lookup' | 'ata' | 'diff'
 
+export type PromptPlacement = 'system' | 'user'
+
 export type PromptSkillId =
   | 'core-grounding'
   | 'project-context'
   | 'edit-context'
   | 'lookup-symbol'
+  | 'ata-answer-protocol'
   | 'ata-evidence-answer'
   | 'diff-output'
   | 'diff-rejection-repair'
@@ -34,6 +37,7 @@ export interface PromptSkillContext {
 export interface PromptSkill {
   id: PromptSkillId
   priority: number
+  placement?: PromptPlacement | 'both'
   appliesTo(profile: TaskProfile, context: PromptSkillContext): boolean
   render(profile: TaskProfile, context: PromptSkillContext): string
 }
@@ -49,4 +53,5 @@ export interface SkillsRuntimeResult {
   selectedSkills: PromptSkillId[]
   selected: SelectedPromptSkill[]
   profile: TaskProfile
+  placement?: PromptPlacement
 }

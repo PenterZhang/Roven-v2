@@ -51,9 +51,33 @@ export interface ActionAmbiguous {
 
 export type ActionState = ActionProposal | ActionAmbiguous
 
+export type DiffDiagnosticCode =
+  | 'NO_DIFF_BLOCK'
+  | 'NO_FILE_HUNKS'
+  | 'FILE_NOT_FOUND'
+  | 'NO_APPLICABLE_EDITS'
+  | 'INSERTION_ONLY_WITHOUT_CONTEXT'
+  | 'EMPTY_OLD_TEXT'
+  | 'OLD_TEXT_NOT_FOUND'
+  | 'HUNK_UNMATCHED'
+  | 'PATCH_TOO_LARGE'
+  | 'PATCH_RATIO_TOO_HIGH'
+  | 'EDIT_TOO_LARGE'
+
+export interface DiffDiagnostic {
+  code: DiffDiagnosticCode
+  message: string
+  severity: 'error' | 'warning'
+  filePath?: string
+  hint?: string
+  oldStart?: number
+  details?: Record<string, string | number | boolean | null | undefined>
+}
+
 export interface DiffRejection {
   reason: 'parse-failed' | 'validation-failed' | 'detection-error'
   errors: string[]
+  diagnostics?: DiffDiagnostic[]
 }
 
 // ─── 消息 & 对话 ───

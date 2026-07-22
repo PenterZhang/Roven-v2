@@ -15,6 +15,8 @@ import type { Context, ExtractedFacts, QuestionPlan, ReasoningResult } from './t
 import { formatContext } from './evidenceFormatter.js'
 import type { SymbolEntry } from './evidenceFormatter.js'
 import { resolveGaps, formatOpenGapsForRetrieval, formatClosedGapsForLLM, type ResolvedFacts } from './gapResolver.js'
+import type { EvidenceGraph } from './evidenceGraph.js'
+import { createTaskProfile, SkillsRuntime } from '../skills/skillsRuntime.js'
 
 // ─── LLM 调用接口 ──────────────────────────────────────
 
@@ -67,17 +69,6 @@ const FACT_EXTRACTOR_PROMPT = `从下方代码中提取关键事实。输出 JSO
 const REASONING_PROMPT = `基于下方代码事实，定位问题根因并给出修复方案。
 
 直接给结论，格式随意。如果可以修复，用 diff 格式。`
-
-/** Streaming investigate prompt: consume anchored question + layered evidence. */
-const SINGLE_SHOT_PROMPT = `中文回答。只基于给定证据，不补造。
-规则：
-1. 优先使用 MINIMAL EVIDENCE PROTOCOL 的 HUMAN ANSWER SEED；复制或轻微压缩，不重新推理。
-2. 任一 closure 为 OPEN 时，只输出四段：结论先说、为什么、下一步、依据；不输出确定根因或 diff。
-3. KNOWN 不能写成未知；UNKNOWN 不能补成已知。类型、number、UI 文案、启发式都不能证明外部契约。
-4. D* / T* 可作事实；S* / I* 仅辅助。关键判断必须引用证据编号。
-5. 已知代码行为不等于业务正确；已确认行为不要再作为同级可疑候选。
-6. 代码标识符、字段路径、函数名必须复制反引号文本，不改写。
-7. 不枚举完整可能性树，只保留当前最小缺失证据。`
 
 // ─── Protocol 实现 ─────────────────────────────────────
 
@@ -142,7 +133,7 @@ export class ReasoningProtocol {
     console.log('[ReasoningProtocol] Starting streaming protocol (single LLM call)')
 
     // ─── 构建问题锚点 + 信息分层 prompt ────────
-    const { text: basePrompt, fullText: fullBasePrompt, gaps, goal, isCompact } = this.buildSingleShotPrompt(
+    const { text: basePrompt, fullText: fullBasePrompt, gaps, goal, isCompact, evidenceGraph } = this.buildSingleShotPrompt(
       context, metadata, userMessage, templateEntities, symbolEntries, questionPlan,
     )
 
@@ -150,24 +141,31 @@ export class ReasoningProtocol {
     // 空 resolvedFacts（单轮无法预知答案），但 Gap Resolver 仍可区分 OPEN / IRRELEVANT
     const resolvedFacts: ResolvedFacts = {}
     const coreQuestion = questionPlan?.coreQuestion || userMessage || ''
-    const gapResult = resolveGaps(gaps, resolvedFacts, coreQuestion)
+    const gapResult = resolveGaps(gaps, resolvedFacts, coreQuestion, evidenceGraph)
 
     const closedSection = formatClosedGapsForLLM(gapResult.closedGaps, gaps)
     const openSection = formatOpenGapsForRetrieval(gapResult.blockingGaps, gaps)
 
     // 组装最终 user prompt
-    const parts: string[] = [basePrompt]
+    const userPromptRuntime = this.buildStreamingUserPrompt(basePrompt)
+    const parts: string[] = [userPromptRuntime.content || basePrompt]
     if (!isCompact && closedSection) parts.push(closedSection)
     if (!isCompact && openSection) parts.push(openSection)
     const userPrompt = parts.join('\n')
 
+    const systemPrompt = this.buildStreamingSystemPrompt()
     const finalMessages: LLMMessage[] = [
-      { role: 'system', content: SINGLE_SHOT_PROMPT },
+      { role: 'system', content: systemPrompt.content },
       { role: 'user', content: userPrompt },
     ]
-    const systemTokens = estimatePromptTokens(SINGLE_SHOT_PROMPT)
+    const systemTokens = estimatePromptTokens(systemPrompt.content)
     const userTokens = estimatePromptTokens(userPrompt)
-    console.log(`[ReasoningProtocol] prompt size: system=${SINGLE_SHOT_PROMPT.length} chars/~${systemTokens} tokens, user=${userPrompt.length} chars/~${userTokens} tokens, total=~${systemTokens + userTokens} tokens`)
+    console.log(`[ReasoningProtocol] system skills=${systemPrompt.selectedSkills.join(', ')}`)
+    console.log(`[ReasoningProtocol] user skills=${userPromptRuntime.selectedSkills.join(', ')}`)
+    if (evidenceGraph) {
+      console.log(`[ReasoningProtocol] evidence graph: nodes=${evidenceGraph.nodes.length}, edges=${evidenceGraph.edges.length}, frontier=${evidenceGraph.frontierGapIds.length}`)
+    }
+    console.log(`[ReasoningProtocol] prompt size: system=${systemPrompt.content.length} chars/~${systemTokens} tokens, user=${userPrompt.length} chars/~${userTokens} tokens, total=~${systemTokens + userTokens} tokens`)
     console.log(`[ReasoningProtocol] gaps: ${gapResult.closedGaps.length} closed, ${gapResult.blockingGaps.length} open, ${gapResult.resolutions.length - gapResult.blockingGaps.length - gapResult.closedGaps.length} irrelevant`)
     if (process.env.ROVEN_DEBUG_PROMPT === '1') {
       console.log('[ReasoningProtocol] ===== FINAL LOCAL MODEL MESSAGES START =====')
@@ -214,6 +212,24 @@ export class ReasoningProtocol {
   }
 
   // ─── Stage 1 Helpers ────────────────────────────────
+
+  private buildStreamingSystemPrompt() {
+    const profile = createTaskProfile({
+      intent: 'investigate',
+      hasEvidenceContext: true,
+      answerMode: 'ata',
+    })
+    return new SkillsRuntime().render(profile, {}, { placement: 'system' })
+  }
+
+  private buildStreamingUserPrompt(evidencePrompt: string) {
+    const profile = createTaskProfile({
+      intent: 'investigate',
+      hasEvidenceContext: Boolean(evidencePrompt.trim()),
+      answerMode: 'ata',
+    })
+    return new SkillsRuntime().render(profile, { evidencePrompt }, { placement: 'user' })
+  }
 
   private buildFactsPrompt(context: Context, metadata?: string | null): string {
     const parts: string[] = []
@@ -334,7 +350,7 @@ export class ReasoningProtocol {
     templateEntities?: string[],
     symbolEntries?: SymbolEntry[],
     questionPlan?: QuestionPlan,
-  ): { text: string; fullText?: string; gaps: import('./types.js').EvidenceGap[]; goal: string; isCompact: boolean } {
+  ): { text: string; fullText?: string; gaps: import('./types.js').EvidenceGap[]; goal: string; isCompact: boolean; evidenceGraph?: EvidenceGraph } {
     const parts: string[] = []
     let gaps: import('./types.js').EvidenceGap[] = []
     let goal = ''
@@ -360,7 +376,7 @@ export class ReasoningProtocol {
       goal = formatted.goal
       console.log(`[ReasoningProtocol] context: ${formatted.evidenceBlocks.length} variables, ${formatted.symbolMap.length} symbols, ${formatted.gaps.length} gaps, ${formatted.compactTokens} compact tokens, ${formatted.totalTokens} full tokens`)
       console.log(`[ReasoningProtocol] goal: ${formatted.goal}`)
-      return { text: parts.join('\n'), fullText: formatted.text, gaps, goal, isCompact: !useFullPrompt }
+      return { text: parts.join('\n'), fullText: formatted.text, gaps, goal, isCompact: !useFullPrompt, evidenceGraph: formatted.evidenceGraph }
     }
 
     return { text: parts.join('\n'), gaps, goal, isCompact: false }

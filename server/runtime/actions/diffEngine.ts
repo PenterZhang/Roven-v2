@@ -15,11 +15,56 @@ interface Hunk {
 export interface DiffParseResult {
   patches: FilePatch[]
   errors: string[]
+  diagnostics: DiffDiagnostic[]
+}
+
+export type DiffDiagnosticCode =
+  | 'NO_DIFF_BLOCK'
+  | 'NO_FILE_HUNKS'
+  | 'FILE_NOT_FOUND'
+  | 'NO_APPLICABLE_EDITS'
+  | 'INSERTION_ONLY_WITHOUT_CONTEXT'
+  | 'EMPTY_OLD_TEXT'
+  | 'OLD_TEXT_NOT_FOUND'
+  | 'HUNK_UNMATCHED'
+  | 'PATCH_TOO_LARGE'
+  | 'PATCH_RATIO_TOO_HIGH'
+  | 'EDIT_TOO_LARGE'
+
+export interface DiffDiagnostic {
+  code: DiffDiagnosticCode
+  message: string
+  severity: 'error' | 'warning'
+  filePath?: string
+  hint?: string
+  oldStart?: number
+  details?: Record<string, string | number | boolean | null | undefined>
+}
+
+export interface DiffValidationResult {
+  ok: boolean
+  errors: string[]
+  diagnostics: DiffDiagnostic[]
 }
 
 /** 内部用：带行号提示的 CodeEdit */
 interface InternalEdit extends CodeEdit {
   lineHint: number
+}
+
+function formatDiagnostic(diagnostic: DiffDiagnostic): string {
+  return diagnostic.filePath
+    ? `${diagnostic.filePath}: ${diagnostic.message}`
+    : diagnostic.message
+}
+
+function pushDiagnostic(
+  diagnostics: DiffDiagnostic[] | undefined,
+  errors: string[] | undefined,
+  diagnostic: DiffDiagnostic,
+) {
+  diagnostics?.push(diagnostic)
+  errors?.push(formatDiagnostic(diagnostic))
 }
 
 /**
@@ -38,10 +83,11 @@ export class DiffEngine {
   validatePatches(
     patches: FilePatch[],
     options: { maxChangedLines?: number; maxChangedRatio?: number } = {},
-  ): { ok: boolean; errors: string[] } {
+  ): DiffValidationResult {
     const maxChangedLines = options.maxChangedLines ?? 120
     const maxChangedRatio = options.maxChangedRatio ?? 0.35
     const errors: string[] = []
+    const diagnostics: DiffDiagnostic[] = []
 
     for (const patch of patches) {
       const oldLineCount = Math.max(1, patch.originalContent.split('\n').length)
@@ -57,25 +103,52 @@ export class DiffEngine {
       const changedLines = addedLines + removedLines
       const changedRatio = changedLines / oldLineCount
       if (changedLines > maxChangedLines) {
-        errors.push(`${patch.filePath}: changed ${changedLines} lines, exceeds ${maxChangedLines}`)
+        pushDiagnostic(diagnostics, errors, {
+          code: 'PATCH_TOO_LARGE',
+          severity: 'error',
+          filePath: patch.filePath,
+          message: `changed ${changedLines} lines, exceeds ${maxChangedLines}`,
+          hint: 'Split the change into a smaller patch or target a narrower block.',
+          details: { changedLines, maxChangedLines },
+        })
       }
       if (changedRatio > maxChangedRatio) {
-        errors.push(`${patch.filePath}: changed ${(changedRatio * 100).toFixed(1)}% of file, exceeds ${(maxChangedRatio * 100).toFixed(0)}%`)
+        pushDiagnostic(diagnostics, errors, {
+          code: 'PATCH_RATIO_TOO_HIGH',
+          severity: 'error',
+          filePath: patch.filePath,
+          message: `changed ${(changedRatio * 100).toFixed(1)}% of file, exceeds ${(maxChangedRatio * 100).toFixed(0)}%`,
+          hint: 'Avoid whole-file rewrites; replace only the located target block.',
+          details: { changedRatio, maxChangedRatio },
+        })
       }
       for (const edit of patch.edits) {
         if (edit.oldText.length === 0) {
-          errors.push(`${patch.filePath}: empty oldText edit is not supported`)
+          pushDiagnostic(diagnostics, errors, {
+            code: 'EMPTY_OLD_TEXT',
+            severity: 'error',
+            filePath: patch.filePath,
+            message: 'empty oldText edit is not supported',
+            hint: 'Represent insertions by replacing a surrounding target block, not by using an empty oldText.',
+          })
           continue
         }
         const editOldLines = edit.oldText.split('\n').length
         const editNewLines = edit.newText.split('\n').length
         if (editOldLines + editNewLines > maxChangedLines) {
-          errors.push(`${patch.filePath}: single edit is too large (${editOldLines + editNewLines} lines)`)
+          pushDiagnostic(diagnostics, errors, {
+            code: 'EDIT_TOO_LARGE',
+            severity: 'error',
+            filePath: patch.filePath,
+            message: `single edit is too large (${editOldLines + editNewLines} lines)`,
+            hint: 'Reduce the edit to the smallest replacement block.',
+            details: { editLines: editOldLines + editNewLines, maxChangedLines },
+          })
         }
       }
     }
 
-    return { ok: errors.length === 0, errors }
+    return { ok: errors.length === 0, errors, diagnostics }
   }
 
   /**
@@ -90,11 +163,17 @@ export class DiffEngine {
 
   async parseUnifiedDiffWithDiagnostics(text: string): Promise<DiffParseResult> {
     const errors: string[] = []
+    const diagnostics: DiffDiagnostic[] = []
     const diffBlocks = this.extractDiffBlocks(text)
     console.log(`[DiffEngine] found ${diffBlocks.length} diff block(s)`)
     if (diffBlocks.length === 0) {
-      errors.push('No unified diff block found')
-      return { patches: [], errors }
+      pushDiagnostic(diagnostics, errors, {
+        code: 'NO_DIFF_BLOCK',
+        severity: 'error',
+        message: 'No unified diff block found',
+        hint: 'Return a fenced ```diff block or a bare unified diff with ---/+++/@@ headers.',
+      })
+      return { patches: [], errors, diagnostics }
     }
 
     const patches: FilePatch[] = []
@@ -102,7 +181,12 @@ export class DiffEngine {
       const files = this.parseDiffBlock(block)
       console.log(`[DiffEngine] parsed ${files.length} file(s) from diff block`)
       if (files.length === 0) {
-        errors.push('Unified diff block did not contain any file hunks')
+        pushDiagnostic(diagnostics, errors, {
+          code: 'NO_FILE_HUNKS',
+          severity: 'error',
+          message: 'Unified diff block did not contain any file hunks',
+          hint: 'Include file headers and at least one @@ hunk.',
+        })
       }
       for (const { filePath, hunks } of files) {
         console.log(`[DiffEngine] file=${filePath}, hunks=${hunks.length}`)
@@ -125,13 +209,19 @@ export class DiffEngine {
             console.log(`[DiffEngine] found correct file: ${actualPath}`)
           } else {
             console.log(`[DiffEngine] no file contains the removed lines, skipping`)
-            errors.push(`${filePath}: file not found and no project file contains the removed lines`)
+            pushDiagnostic(diagnostics, errors, {
+              code: 'FILE_NOT_FOUND',
+              severity: 'error',
+              filePath,
+              message: 'file not found and no project file contains the removed lines',
+              hint: 'Use the exact project-relative file path and include original removed lines from the current file.',
+            })
             continue
           }
         }
 
         // 3. 尝试应用 hunk
-        let modifiedContent = this.applyHunks(originalContent, hunks, errors, actualPath)
+        let modifiedContent = this.applyHunks(originalContent, hunks, errors, diagnostics, actualPath)
 
         // 4. 应用失败 → 搜索项目找正确文件
         if (modifiedContent === null && searchPattern.length > 0) {
@@ -140,24 +230,34 @@ export class DiffEngine {
           if (found) {
             actualPath = found.path
             originalContent = found.content
-            modifiedContent = this.applyHunks(originalContent, hunks, errors, actualPath)
+            modifiedContent = this.applyHunks(originalContent, hunks, errors, diagnostics, actualPath)
             console.log(`[DiffEngine] retried with ${actualPath}: ${modifiedContent ? 'OK' : 'FAILED'}`)
           }
         }
 
         if (modifiedContent === null) {
           console.log(`[DiffEngine] applyHunks failed for ${actualPath}`)
-          errors.push(`${actualPath}: diff hunk could not be matched to the current file content`)
+          pushDiagnostic(diagnostics, errors, {
+            code: 'HUNK_UNMATCHED',
+            severity: 'error',
+            filePath: actualPath,
+            message: 'diff hunk could not be matched to the current file content',
+            hint: 'Replace the full current target block and include enough unchanged context lines.',
+          })
           continue
         }
 
         // 计算 CodeEdit（只包含变更行，用于精确 apply）
-        const edits = this.hunksToEdits(hunks, errors, actualPath)
+        const edits = this.hunksToEdits(hunks, errors, diagnostics, actualPath)
 
         patches.push({ filePath: actualPath, originalContent, modifiedContent, edits })
       }
     }
-    return { patches, errors: Array.from(new Set(errors)) }
+    return {
+      patches,
+      errors: Array.from(new Set(errors)),
+      diagnostics: this.dedupeDiagnostics(diagnostics),
+    }
   }
 
   /**
@@ -248,20 +348,40 @@ export class DiffEngine {
    * CodeEdit 方案：每个 hunk 只替换变更行（removed → added），
    * 上下文行仅用于定位，不参与替换。从后往前应用避免偏移。
    */
-  private applyHunks(original: string, hunks: Hunk[], errors?: string[], filePath = 'diff'): string | null {
+  private applyHunks(
+    original: string,
+    hunks: Hunk[],
+    errors?: string[],
+    diagnostics?: DiffDiagnostic[],
+    filePath = 'diff',
+  ): string | null {
     // 1. Hunk → CodeEdit
-    const edits = this.hunksToEdits(hunks, errors, filePath)
-    if (edits.length === 0) return null
+    const edits = this.hunksToEdits(hunks, errors, diagnostics, filePath)
+    if (edits.length === 0) {
+      pushDiagnostic(diagnostics, errors, {
+        code: 'NO_APPLICABLE_EDITS',
+        severity: 'error',
+        filePath,
+        message: 'diff did not produce any applicable edit',
+        hint: 'Use a replacement hunk that contains current old lines and desired new lines.',
+      })
+      return null
+    }
 
     // 2. 从后往前应用
-    return this.applyEdits(original, edits, errors, filePath)
+    return this.applyEdits(original, edits, errors, diagnostics, filePath)
   }
 
   /**
    * 将 Hunk 列表转为 CodeEdit 列表
    * 每个 hunk → 一个 edit：只替换 removedLines → addedLines
    */
-  private hunksToEdits(hunks: Hunk[], errors?: string[], filePath = 'diff'): InternalEdit[] {
+  private hunksToEdits(
+    hunks: Hunk[],
+    errors?: string[],
+    diagnostics?: DiffDiagnostic[],
+    filePath = 'diff',
+  ): InternalEdit[] {
     const edits: InternalEdit[] = []
     for (const hunk of hunks) {
       const lineHint = Math.max(0, hunk.oldStart - 1)
@@ -269,7 +389,14 @@ export class DiffEngine {
         const oldText = this.buildInsertionAnchorText(hunk)
         if (!oldText) {
           console.warn(`[DiffEngine] insertion-only hunk has insufficient context, skipping (oldStart=${hunk.oldStart})`)
-          errors?.push(`${filePath}: insertion-only hunk is not supported without surrounding context at oldStart=${hunk.oldStart}; replace the full target block instead`)
+          pushDiagnostic(diagnostics, errors, {
+            code: 'INSERTION_ONLY_WITHOUT_CONTEXT',
+            severity: 'error',
+            filePath,
+            oldStart: hunk.oldStart,
+            message: `insertion-only hunk is not supported without surrounding context at oldStart=${hunk.oldStart}`,
+            hint: 'Replace the full target block or include both leading and trailing context lines.',
+          })
           continue
         }
 
@@ -303,13 +430,25 @@ export class DiffEngine {
    * 按 startOffset 从大到小应用 CodeEdit
    * 精确匹配 oldText → 替换为 newText，从后往前避免偏移
    */
-  private applyEdits(content: string, edits: CodeEdit[], errors?: string[], filePath = 'diff'): string | null {
+  private applyEdits(
+    content: string,
+    edits: CodeEdit[],
+    errors?: string[],
+    diagnostics?: DiffDiagnostic[],
+    filePath = 'diff',
+  ): string | null {
     const positioned: Array<{ edit: CodeEdit; index: number; length: number }> = []
 
     for (const edit of edits) {
       if (edit.oldText.length === 0) {
         console.warn('[DiffEngine] CodeEdit oldText is empty, rejecting insertion edit')
-        errors?.push(`${filePath}: empty oldText edit is not supported`)
+        pushDiagnostic(diagnostics, errors, {
+          code: 'EMPTY_OLD_TEXT',
+          severity: 'error',
+          filePath,
+          message: 'empty oldText edit is not supported',
+          hint: 'Represent insertions by replacing a surrounding target block, not by using an empty oldText.',
+        })
         continue
       }
       const lineHint = (edit as Partial<InternalEdit>).lineHint
@@ -322,7 +461,13 @@ export class DiffEngine {
       }
       if (idx === -1) {
         console.warn(`[DiffEngine] CodeEdit oldText not found, skipping (${edit.oldText.slice(0, 60)}...)`)
-        errors?.push(`${filePath}: oldText not found in current file content`)
+        pushDiagnostic(diagnostics, errors, {
+          code: 'OLD_TEXT_NOT_FOUND',
+          severity: 'error',
+          filePath,
+          message: 'oldText not found in current file content',
+          hint: 'Refresh the target block from the current file before generating the diff.',
+        })
         continue
       }
       positioned.push({ edit, index: idx, length: edit.oldText.length })
@@ -338,6 +483,23 @@ export class DiffEngine {
       result = result.slice(0, index) + edit.newText + result.slice(index + length)
     }
 
+    return result
+  }
+
+  private dedupeDiagnostics(diagnostics: DiffDiagnostic[]): DiffDiagnostic[] {
+    const seen = new Set<string>()
+    const result: DiffDiagnostic[] = []
+    for (const diagnostic of diagnostics) {
+      const key = [
+        diagnostic.code,
+        diagnostic.filePath ?? '',
+        diagnostic.message,
+        diagnostic.oldStart ?? '',
+      ].join('|')
+      if (seen.has(key)) continue
+      seen.add(key)
+      result.push(diagnostic)
+    }
     return result
   }
 
@@ -718,28 +880,17 @@ export class DiffEngine {
     let totalDeletions = 0
 
     for (const patch of patches) {
-      const oldLines = patch.originalContent.split('\n')
-      const newLines = patch.modifiedContent.split('\n')
-
-      const additions = Math.max(0, newLines.length - oldLines.length)
-      const deletions = Math.max(0, oldLines.length - newLines.length)
-
-      const maxLines = Math.max(oldLines.length, newLines.length)
-      let changedLines = 0
-      for (let i = 0; i < maxLines; i++) {
-        if (oldLines[i] !== newLines[i]) {
-          changedLines++
-        }
+      for (const part of diffLines(patch.originalContent, patch.modifiedContent)) {
+        const lineCount = part.value.split('\n').length - (part.value.endsWith('\n') ? 1 : 0)
+        if (part.added) totalAdditions += lineCount
+        if (part.removed) totalDeletions += lineCount
       }
-
-      totalAdditions += changedLines - deletions
-      totalDeletions += changedLines - additions
     }
 
     return {
       totalFiles: patches.length,
-      totalAdditions: Math.max(0, totalAdditions),
-      totalDeletions: Math.max(0, totalDeletions),
+      totalAdditions,
+      totalDeletions,
     }
   }
 }
