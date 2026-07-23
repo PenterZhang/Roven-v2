@@ -78,6 +78,17 @@ export const conversationApi = {
     })
   },
 
+  mergeIMessageConversations(data: {
+    targetId: string
+    targetTitle: string
+    sourceIds: string[]
+  }): Promise<{ success: boolean; merged: number }> {
+    return request('/conversations/imessage/merge', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    })
+  },
+
   // 添加消息
   addMessage(
     conversationId: string,
@@ -275,5 +286,18 @@ export const runtimeApi = {
   /** 获取 Runtime 状态 */
   status(): Promise<{ status: string; capabilities: unknown }> {
     return request('/runtime/status')
+  },
+}
+
+export const imessageApi = {
+  send(data: { contactName?: string; handle?: string; text: string }): Promise<{
+    success: boolean
+    handle: string
+    contactName?: string
+  }> {
+    return request('/imessage/send', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    })
   },
 }

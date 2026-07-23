@@ -1,4 +1,4 @@
-import { BrowserWindow, app, dialog, ipcMain, nativeImage } from "electron";
+import { BrowserWindow, app, dialog, ipcMain, nativeImage, shell } from "electron";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 //#region electron/main.ts
@@ -8,6 +8,10 @@ process.env.VITE_PUBLIC = app.isPackaged ? process.env.DIST : path.join(process.
 var iconPath = path.join(process.env.VITE_PUBLIC, "logo.png");
 var win;
 var VITE_DEV_SERVER_URL = process.env["VITE_DEV_SERVER_URL"];
+function isAppUrl(url) {
+	if (VITE_DEV_SERVER_URL && url.startsWith(VITE_DEV_SERVER_URL)) return true;
+	return url.startsWith("file://");
+}
 function createWindow() {
 	if (process.platform === "darwin") {
 		const icon = nativeImage.createFromPath(iconPath);
@@ -27,6 +31,18 @@ function createWindow() {
 	win.webContents.on("did-finish-load", () => {
 		win?.webContents.send("main-process-message", (/* @__PURE__ */ new Date()).toLocaleString());
 	});
+	win.webContents.setWindowOpenHandler(({ url }) => {
+		if (!isAppUrl(url)) {
+			shell.openExternal(url);
+			return { action: "deny" };
+		}
+		return { action: "allow" };
+	});
+	win.webContents.on("will-navigate", (event, url) => {
+		if (isAppUrl(url)) return;
+		event.preventDefault();
+		shell.openExternal(url);
+	});
 	if (VITE_DEV_SERVER_URL) win.loadURL(VITE_DEV_SERVER_URL);
 	else win.loadFile(path.join(process.env.DIST, "index.html"));
 }
@@ -43,6 +59,11 @@ ipcMain.handle("select-folder", async () => {
 	const result = await dialog.showOpenDialog({ properties: ["openDirectory"] });
 	if (result.canceled || result.filePaths.length === 0) return null;
 	return result.filePaths[0];
+});
+ipcMain.handle("open-external", async (_event, url) => {
+	if (!/^https?:\/\//i.test(url)) return false;
+	await shell.openExternal(url);
+	return true;
 });
 app.whenReady().then(createWindow);
 //#endregion

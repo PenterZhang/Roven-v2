@@ -2,6 +2,7 @@ import { Router } from 'express'
 import db from '../db.js'
 
 const router = Router()
+const IMESSAGE_CONVERSATION_PREFIX = 'imessage-'
 
 function parseAction(action: string | null | undefined) {
   if (!action) return undefined
@@ -19,9 +20,24 @@ function mapMessage(row: any) {
   }
 }
 
+function purgeInvalidIMessageConversationMessages(): void {
+  db.prepare(`
+    DELETE FROM messages
+    WHERE id LIKE 'imsg-%'
+      AND (
+        content LIKE '%NSAttributedString%'
+        OR content LIKE '%NSString%'
+        OR content LIKE '%NSObject%'
+        OR content LIKE '%NSDictionary%'
+        OR content LIKE '%NSKeyedArchiver%'
+      )
+  `).run()
+}
+
 // 获取所有对话（按更新时间倒序）
 router.get('/', (_req, res) => {
   try {
+    purgeInvalidIMessageConversationMessages()
     const conversations = db.prepare(`
       SELECT id, title, created_at, updated_at
       FROM conversations
@@ -37,6 +53,7 @@ router.get('/', (_req, res) => {
 // 获取单个对话及其消息
 router.get('/:id', (req, res) => {
   try {
+    purgeInvalidIMessageConversationMessages()
     const { id } = req.params
 
     const conversation = db.prepare(`
@@ -128,6 +145,10 @@ router.put('/:id', (req, res) => {
 router.delete('/:id', (req, res) => {
   try {
     const { id } = req.params
+    if (id.startsWith(IMESSAGE_CONVERSATION_PREFIX)) {
+      res.status(403).json({ error: 'iMessage 会话不可删除' })
+      return
+    }
 
     const result = db.prepare('DELETE FROM conversations WHERE id = ?').run(id)
 
@@ -137,6 +158,72 @@ router.delete('/:id', (req, res) => {
     }
 
     res.json({ success: true })
+  } catch (err: any) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// 合并 iMessage 联系人会话：把旧 handle 会话迁移到称呼会话，修复“一人多账号多会话”。
+router.post('/imessage/merge', (req, res) => {
+  try {
+    const { targetId, targetTitle, sourceIds } = req.body as {
+      targetId?: string
+      targetTitle?: string
+      sourceIds?: string[]
+    }
+
+    if (!targetId || !targetId.startsWith(IMESSAGE_CONVERSATION_PREFIX)) {
+      res.status(400).json({ error: 'targetId must be an iMessage conversation id' })
+      return
+    }
+
+    const sources = (sourceIds || [])
+      .filter(id => id && id !== targetId && id.startsWith(IMESSAGE_CONVERSATION_PREFIX))
+
+    db.prepare(`
+      INSERT OR IGNORE INTO conversations (id, title)
+      VALUES (?, ?)
+    `).run(targetId, targetTitle || 'iMessage')
+
+    db.prepare(`
+      UPDATE conversations
+      SET title = ?, updated_at = datetime('now', 'localtime')
+      WHERE id = ?
+    `).run(targetTitle || 'iMessage', targetId)
+
+    const tx = db.transaction((ids: string[]) => {
+      for (const sourceId of ids) {
+        db.prepare(`
+          UPDATE OR IGNORE messages
+          SET conversation_id = ?
+          WHERE conversation_id = ?
+        `).run(targetId, sourceId)
+
+        const sourceDraft = db.prepare(`
+          SELECT input_text, attached_files
+          FROM conversation_drafts
+          WHERE conversation_id = ?
+        `).get(sourceId) as { input_text: string; attached_files: string } | undefined
+
+        if (sourceDraft?.input_text) {
+          db.prepare(`
+            INSERT OR REPLACE INTO conversation_drafts (conversation_id, input_text, attached_files, updated_at)
+            VALUES (?, ?, ?, datetime('now', 'localtime'))
+          `).run(targetId, sourceDraft.input_text, sourceDraft.attached_files || '[]')
+        }
+
+        db.prepare('DELETE FROM conversation_drafts WHERE conversation_id = ?').run(sourceId)
+        db.prepare('DELETE FROM conversations WHERE id = ?').run(sourceId)
+      }
+      db.prepare(`
+        UPDATE conversations
+        SET updated_at = datetime('now', 'localtime')
+        WHERE id = ?
+      `).run(targetId)
+    })
+
+    tx(sources)
+    res.json({ success: true, merged: sources.length })
   } catch (err: any) {
     res.status(500).json({ error: err.message })
   }

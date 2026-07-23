@@ -24,6 +24,14 @@ export default function MessageBubble({ message, isStreaming }: Props) {
   const isThinkingPhase = isStreaming && hasThinking && !message.content
   // 思考结束但回复还在进行
   const isThinkingDone = isStreaming && hasThinking && !!message.content
+  const waitingLabel =
+    message.status === 'checking_sources'
+      ? '正在判断联网需求...'
+      : message.status === 'searching'
+      ? '正在联网检索...'
+      : message.status === 'waiting_model'
+        ? '正在等待模型回复...'
+        : '正在等待模型回复...'
 
   // 计时器：思考阶段计秒
   useEffect(() => {
@@ -172,6 +180,15 @@ export default function MessageBubble({ message, isStreaming }: Props) {
   }
 
   const updateMessageAction = useChatStore((s) => s.updateMessageAction)
+  const textBody = typeof message.content === 'string'
+    ? message.content
+    : Array.isArray(message.content)
+      ? message.content
+          .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
+          .map((p) => p.text)
+          .join('\n')
+      : ''
+  const imessageMatch = textBody.match(/^📩\s*([^:\n]+)(?::|\n\n)([\s\S]*)$/)
 
   return (
     <div className={`${styles.bubble} ${styles.assistant}`}>
@@ -222,20 +239,18 @@ export default function MessageBubble({ message, isStreaming }: Props) {
 
           {/* rename 时不显示正文，其他情况显示正文 */}
           {!(message.action?.type === 'proposal' && message.action.source === 'rename') && message.content ? (
-            <MarkdownRenderer
-              content={
-                typeof message.content === 'string'
-                  ? message.content
-                  : message.content
-                      .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
-                      .map((p) => p.text)
-                      .join('\n')
-              }
-            />
+            imessageMatch ? (
+              <div className={styles.imessageContent}>
+                <div className={styles.imessageHeader}>📩 {imessageMatch[1].trim()}</div>
+                <div className={styles.imessageText}>{imessageMatch[2].trim()}</div>
+              </div>
+            ) : (
+              <MarkdownRenderer content={textBody} />
+            )
           ) : (
             !message.action && isStreaming && !hasThinking && (
               <div className={styles.waiting}>
-                <div className={styles.waitingLabel}>正在等待AI输出</div>
+                <div className={styles.waitingLabel}>{waitingLabel}</div>
                 <div className={styles.waitingDots}>
                   <span /><span /><span />
                 </div>

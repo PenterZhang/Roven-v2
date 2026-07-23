@@ -18,7 +18,10 @@ electron.contextBridge.exposeInMainWorld("ipcRenderer", {
 		return electron.ipcRenderer.invoke(channel, ...omit);
 	}
 });
-electron.contextBridge.exposeInMainWorld("roven", { 
-/** 选择文件夹，返回绝对路径或 null */
-selectFolder: () => electron.ipcRenderer.invoke("select-folder") });
+electron.contextBridge.exposeInMainWorld("roven", {
+	/** 选择文件夹，返回绝对路径或 null */
+	selectFolder: () => electron.ipcRenderer.invoke("select-folder"),
+	/** 使用系统默认浏览器打开外部链接 */
+	openExternal: (url) => electron.ipcRenderer.invoke("open-external", url)
+});
 //#endregion

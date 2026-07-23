@@ -8,6 +8,7 @@ import settingsRouter from './routes/settings.js'
 import configRouter from './routes/config.js'
 import mediaRouter from './routes/media.js'
 import actionRouter from './routes/action.js'
+import imessageRouter from './routes/imessage.js'
 import { migrateFromDbIfNeeded } from './config.js'
 
 // 启动时自动迁移旧配置
@@ -34,6 +35,7 @@ app.use('/api/settings', settingsRouter)
 app.use('/api/config', configRouter)
 app.use('/api/media', mediaRouter)
 app.use('/api/action', actionRouter)
+app.use('/api/imessage', imessageRouter)
 
 // Health check
 app.get('/api/health', (_req, res) => {

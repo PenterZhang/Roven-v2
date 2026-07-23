@@ -61,6 +61,19 @@ function CodeBlock({
   )
 }
 
+function isHttpUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url)
+}
+
+function openExternalLink(url: string) {
+  const roven = (window as any).roven
+  if (roven?.openExternal) {
+    roven.openExternal(url).catch(() => window.open(url, '_blank', 'noopener,noreferrer'))
+    return
+  }
+  window.open(url, '_blank', 'noopener,noreferrer')
+}
+
 export default function MarkdownRenderer({ content }: Props) {
   return (
     <div className={styles.markdown}>
@@ -98,6 +111,27 @@ export default function MarkdownRenderer({ content }: Props) {
             }
             // 普通图片
             return <img src={src} alt={alt} {...props} style={{ maxWidth: '100%', borderRadius: 8 }} />
+          },
+          a({ href, children, ...props }) {
+            const url = typeof href === 'string' ? href : ''
+            if (!isHttpUrl(url)) {
+              return <a href={href} {...props}>{children}</a>
+            }
+
+            return (
+              <a
+                href={url}
+                {...props}
+                target="_blank"
+                rel="noreferrer"
+                onClick={(event) => {
+                  event.preventDefault()
+                  openExternalLink(url)
+                }}
+              >
+                {children}
+              </a>
+            )
           },
         }}
       >

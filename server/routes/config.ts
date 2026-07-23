@@ -111,4 +111,51 @@ router.post('/test-provider', async (req, res) => {
   }
 })
 
+/**
+ * POST /api/config/test-tavily
+ * 测试 Tavily API Key 是否可用。
+ *
+ * 优先使用请求体中的 apiKey；没有传时读取 ~/.roven/config.json。
+ * 使用 /usage 做轻量检测，避免测试按钮消耗搜索额度。
+ */
+router.post('/test-tavily', async (req, res) => {
+  const body = req.body as { apiKey?: string }
+  const apiKey = (body.apiKey ?? loadConfig().tavily?.apiKey ?? '').trim()
+
+  if (!apiKey) {
+    res.status(400).json({ success: false, error: 'Tavily API Key is required' })
+    return
+  }
+
+  try {
+    const response = await fetch('https://api.tavily.com/usage', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      signal: AbortSignal.timeout(10000),
+    })
+
+    if (!response.ok) {
+      const text = await response.text().catch(() => '')
+      res.json({
+        success: false,
+        error: `Tavily 返回 ${response.status}: ${text.slice(0, 200) || response.statusText}`,
+      })
+      return
+    }
+
+    const data = await response.json().catch(() => ({})) as any
+    res.json({
+      success: true,
+      usage: data,
+    })
+  } catch (err: any) {
+    const msg = err.name === 'TimeoutError'
+      ? '连接超时（10秒）'
+      : err.message ?? '未知错误'
+    res.json({ success: false, error: msg })
+  }
+})
+
 export default router

@@ -11,6 +11,10 @@ import { ReasoningProtocol } from '../runtime/planner/reasoningProtocol.js'
 import { buildChatPromptRuntime } from '../runtime/planner/promptRuntime.js'
 import { compileEvidenceRequirements, renderEvidenceRequirementPlan } from '../runtime/planner/evidenceRequirements.js'
 import { IntentType } from '../runtime/actions/types.js'
+import { renderWebSearchEvidence, TavilySearchRuntime } from '../runtime/runtimes/search/tavily.js'
+import { EvidenceNeedRouter } from '../runtime/runtimes/search/evidenceNeedRouter.js'
+import { decideStaticSearch, type SearchDecision } from '../runtime/runtimes/search/searchDecision.js'
+import { WebEvidenceFilter } from '../runtime/runtimes/search/webEvidenceFilter.js'
 import type { LLMCallFn, StreamingLLMCallFn, LLMMessage } from '../runtime/planner/reasoningProtocol.js'
 const router = Router()
 
@@ -148,7 +152,71 @@ let codeRuntime: CodeRuntime | null = null
 let gitRuntime: GitRuntime | null = null
 let intentClassifier: IntentClassifier | null = null
 let toolExecutor: ToolExecutor | null = null
+const searchRuntime = new TavilySearchRuntime()
 const projectMetadataCache = new Map<string, string | null>()
+
+function ensureChatStream(res: any) {
+  if (res.headersSent) return
+  res.setHeader('Content-Type', 'text/event-stream')
+  res.setHeader('Cache-Control', 'no-cache')
+  res.setHeader('Connection', 'keep-alive')
+  res.flushHeaders()
+}
+
+function writeChatEvent(res: any, payload: Record<string, unknown>) {
+  ensureChatStream(res)
+  res.write(`data: ${JSON.stringify(payload)}\n\n`)
+}
+
+async function resolveSearchDecision(input: {
+  message: string
+  mode?: 'off' | 'force' | 'auto'
+  hasProject: boolean
+  model: string
+  ollamaHost?: string
+}): Promise<SearchDecision> {
+  const staticDecision = decideStaticSearch({ message: input.message, mode: input.mode })
+  if (staticDecision.decision === 'search' || input.mode !== 'auto') {
+    return staticDecision
+  }
+
+  try {
+    const router = new EvidenceNeedRouter(async (routerMessages) => {
+      return callOllamaForProtocol(routerMessages as LLMMessage[], input.model, input.ollamaHost || DEFAULT_OLLAMA_HOST)
+    })
+    const routed = await router.route({
+      message: input.message,
+      hasProject: input.hasProject,
+      currentDate: new Date().toISOString().slice(0, 10),
+    })
+
+    process.stdout.write(`[EvidenceNeedRouter] requiresWeb=${routed.requiresWeb ? 'yes' : 'no'} source=${routed.source} confidence=${routed.confidence} query="${routed.query ?? ''}" reason="${routed.reason}"\n`)
+
+    if (routed.requiresWeb) {
+      return {
+        decision: 'search',
+        query: routed.query || staticDecision.query,
+        reason: 'auto-evidence-router',
+        confidence: routed.confidence,
+      }
+    }
+
+    return {
+      decision: 'skip',
+      query: staticDecision.query,
+      reason: 'not-needed',
+      confidence: routed.confidence,
+    }
+  } catch (err: any) {
+    process.stdout.write(`[EvidenceNeedRouter] failed: ${err?.message ?? 'unknown error'}\n`)
+    return {
+      decision: 'skip',
+      query: staticDecision.query,
+      reason: 'auto-router-failed',
+      confidence: 0,
+    }
+  }
+}
 
 export function setCodeRuntime(rt: CodeRuntime) {
   codeRuntime = rt
@@ -239,6 +307,56 @@ function applyDiffDetectionPayload(payload: Record<string, any>, detection: Diff
   if (detection.rejection) payload.diffRejection = detection.rejection
 }
 
+export class WebCitationOutputFormatter {
+  private pending = ''
+  private stopped = false
+
+  constructor(private readonly citationUrls: string[]) {}
+
+  push(content: string): string {
+    if (!content || this.stopped) return ''
+
+    this.pending += content
+    const sourceIndex = this.findSourceSectionIndex(this.pending)
+    if (sourceIndex >= 0) {
+      const output = this.pending.slice(0, sourceIndex)
+      this.pending = ''
+      this.stopped = true
+      return this.linkCitations(output)
+    }
+
+    const keepChars = 64
+    if (this.pending.length <= keepChars) return ''
+
+    const output = this.pending.slice(0, -keepChars)
+    this.pending = this.pending.slice(-keepChars)
+    return this.linkCitations(output)
+  }
+
+  flush(): string {
+    if (this.stopped) return ''
+
+    const sourceIndex = this.findSourceSectionIndex(this.pending)
+    const output = sourceIndex >= 0 ? this.pending.slice(0, sourceIndex) : this.pending
+    this.pending = ''
+    this.stopped = sourceIndex >= 0
+    return this.linkCitations(output)
+  }
+
+  private findSourceSectionIndex(text: string): number {
+    const match = text.match(/(?:^|\n)\s*(来源|参考来源|Sources?|References)\s*[:：]/i)
+    return match?.index ?? -1
+  }
+
+  private linkCitations(text: string): string {
+    return this.citationUrls.reduce((current, url, index) => {
+      const label = `W${index + 1}`
+      const markdownUrl = url.replace(/>/g, '%3E')
+      return current.replace(new RegExp(`\\[${label}\\](?!\\()`, 'g'), `[${label}](<${markdownUrl}>)`)
+    }, text)
+  }
+}
+
 async function streamOllama(
   res: import('express').Response,
   enrichedMessages: ChatMessage[],
@@ -247,6 +365,7 @@ async function streamOllama(
   abortController: AbortController,
   isClientDisconnected: () => boolean,
   projectPath?: string,
+  citationUrls: string[] = [],
 ) {
   console.log('[Chat:Ollama] Requesting from:', `${host}/api/chat`)
   console.log('[Chat:Ollama] Model:', model)
@@ -280,6 +399,7 @@ async function streamOllama(
   let buffer = ''
   let chunkCount = 0
   let accumulated = ''  // 累积 LLM 输出，用于 diff 检测
+  const citationFormatter = citationUrls.length > 0 ? new WebCitationOutputFormatter(citationUrls) : null
 
   while (true) {
     if (isClientDisconnected()) {
@@ -312,11 +432,15 @@ async function streamOllama(
         const content = json.message?.content ?? ''
         const thinking = json.message?.thinking ?? ''
         const isDone = json.done ?? false
+        let outgoingContent = citationFormatter ? citationFormatter.push(content) : content
+        if (isDone && citationFormatter) {
+          outgoingContent += citationFormatter.flush()
+        }
 
-        if (content) accumulated += content
+        if (outgoingContent) accumulated += outgoingContent
 
-        if (content || thinking || isDone) {
-          const payload: Record<string, any> = { content, thinking, done: isDone }
+        if (outgoingContent || thinking || isDone) {
+          const payload: Record<string, any> = { content: outgoingContent, thinking, done: isDone }
           // 流结束时检测 unified diff
           if (isDone && projectPath && containsActionCandidate(accumulated)) {
             try {
@@ -355,6 +479,7 @@ async function streamOpenAI(
   isClientDisconnected: () => boolean,
   endpoint: string = '/chat/completions',
   projectPath?: string,
+  citationUrls: string[] = [],
 ) {
   const normalizedBase = baseUrl.replace(/\/chat\/completions\/?$/i, '').replace(/\/+$/, '')
   const url = `${normalizedBase}${endpoint}`
@@ -394,6 +519,7 @@ async function streamOpenAI(
   const decoder = new TextDecoder()
   let buffer = ''
   let accumulated = ''  // 累积 LLM 输出，用于 diff 检测
+  const citationFormatter = citationUrls.length > 0 ? new WebCitationOutputFormatter(citationUrls) : null
 
   while (true) {
     if (isClientDisconnected()) {
@@ -418,7 +544,9 @@ async function streamOpenAI(
 
       // 流结束标记
       if (payload === '[DONE]') {
-        const donePayload: Record<string, any> = { done: true }
+        const finalContent = citationFormatter ? citationFormatter.flush() : ''
+        if (finalContent) accumulated += finalContent
+        const donePayload: Record<string, any> = { content: finalContent || undefined, done: true }
         // 流结束时检测 unified diff
         if (projectPath && containsActionCandidate(accumulated)) {
           try {
@@ -440,12 +568,16 @@ async function streamOpenAI(
         const content = delta?.content ?? ''
         const reasoning = delta?.reasoning_content ?? delta?.reasoning ?? ''
         const finishReason = json.choices?.[0]?.finish_reason
+        let outgoingContent = citationFormatter ? citationFormatter.push(content) : content
+        if (finishReason === 'stop' && citationFormatter) {
+          outgoingContent += citationFormatter.flush()
+        }
 
-        if (content) accumulated += content
+        if (outgoingContent) accumulated += outgoingContent
 
-        if (content || reasoning || finishReason === 'stop') {
+        if (outgoingContent || reasoning || finishReason === 'stop') {
           const ssePayload: Record<string, any> = {
-            content: content || undefined,
+            content: outgoingContent || undefined,
             thinking: reasoning || undefined,
             done: finishReason === 'stop',
           }
@@ -479,11 +611,11 @@ async function streamOpenAI(
 
 /**
  * POST /
- * Body: { messages, model, provider?, ollamaHost?, baseUrl?, apiKey?, projectPath? }
+ * Body: { messages, model, provider?, ollamaHost?, baseUrl?, apiKey?, projectPath?, webSearchMode? }
  * Returns: SSE stream
  */
 router.post('/', async (req, res) => {
-  const { messages, model, provider, ollamaHost, baseUrl, apiKey, projectPath, endpoint } = req.body as {
+  const { messages, model, provider, ollamaHost, baseUrl, apiKey, projectPath, endpoint, webSearchMode } = req.body as {
     messages: ChatMessage[]
     model: string
     provider?: 'ollama' | 'openai'
@@ -492,6 +624,7 @@ router.post('/', async (req, res) => {
     apiKey?: string
     projectPath?: string
     endpoint?: string
+    webSearchMode?: 'off' | 'force' | 'auto'
   }
 
   if (!messages || !model) {
@@ -509,6 +642,10 @@ router.post('/', async (req, res) => {
 
   // 如果有关联项目，查询 CodeRuntime 注入代码上下文
   let enrichedMessages = messages
+  const lastUserMsg = messages.filter(m => m.role === 'user').pop()
+  let webSearchPrompt: string | null = null
+  let webSearchRequested = false
+  let webCitationUrls: string[] = []
 
   // 自动恢复 CodeRuntime 索引（服务器重启后）
   if (projectPath && codeRuntime) {
@@ -529,8 +666,47 @@ router.post('/', async (req, res) => {
   }
 
   process.stdout.write(`[Chat] projectPath: ${projectPath} | codeRuntime status: ${codeRuntime?.status}\n`)
-  if (projectPath) {
-    const lastUserMsg = messages.filter(m => m.role === 'user').pop()
+  if (lastUserMsg) {
+    if ((webSearchMode ?? 'off') === 'auto') {
+      process.stdout.write(`[EvidenceNeedRouter] checking: mode=auto, project=${projectPath ? 'yes' : 'no'}\n`)
+      writeChatEvent(res, { status: 'checking_sources', done: false })
+    }
+
+    const searchDecision = await resolveSearchDecision({
+      message: lastUserMsg.content,
+      mode: webSearchMode ?? 'off',
+      hasProject: Boolean(projectPath),
+      model,
+      ollamaHost,
+    })
+    webSearchRequested = searchDecision.decision === 'search'
+    process.stdout.write(`[SearchDecision] decision=${searchDecision.decision} mode=${webSearchMode ?? 'off'} reason=${searchDecision.reason} confidence=${searchDecision.confidence} project=${projectPath ? 'yes' : 'no'} query="${searchDecision.query}"\n`)
+
+    if (webSearchRequested) {
+      process.stdout.write(`[SearchDecision] search: mode=${webSearchMode ?? 'off'}, reason=${searchDecision.reason}, confidence=${searchDecision.confidence}, query="${searchDecision.query}"\n`)
+      writeChatEvent(res, { status: 'searching', done: false })
+      try {
+        process.stdout.write(`[SearchRuntime] Tavily search start: query="${searchDecision.query}"\n`)
+        const bundle = await searchRuntime.search(searchDecision.query, { maxResults: 5, searchDepth: 'basic' })
+        const evidenceFilter = new WebEvidenceFilter(async (filterMessages) => {
+          return callOllamaForProtocol(filterMessages as LLMMessage[], model, ollamaHost || DEFAULT_OLLAMA_HOST)
+        })
+        const filteredBundle = await evidenceFilter.filter(bundle)
+        webCitationUrls = filteredBundle.results.map(result => result.url)
+        webSearchPrompt = renderWebSearchEvidence(filteredBundle)
+        process.stdout.write(`[SearchRuntime] Tavily results=${bundle.results.length}, primary=${filteredBundle.results.length}, related=${filteredBundle.relatedResults?.length ?? 0}, rejected=${filteredBundle.rejectedResults?.length ?? 0}, chars=${webSearchPrompt.length}\n`)
+        process.stdout.write(`[WebEvidence] injected provider=${filteredBundle.provider}, query="${filteredBundle.query}", sourceIds=${filteredBundle.results.map(result => result.id).join(',') || 'none'}\n`)
+      } catch (err: any) {
+        process.stdout.write(`[SearchRuntime] failed: ${err?.message ?? 'unknown error'}\n`)
+        writeChatEvent(res, { content: `联网搜索失败：${err?.message ?? '未知错误'}`, done: true })
+        res.end()
+        return
+      }
+    }
+  }
+
+  if (projectPath && !webSearchRequested) {
+    process.stdout.write(`[RouteDecision] codePlanner=enabled reason=project-selected-and-web-search-skipped\n`)
     if (lastUserMsg) {
       const projectName = projectPath.split('/').pop() || projectPath
       let plannerPrompt: string | null = null
@@ -834,13 +1010,23 @@ router.post('/', async (req, res) => {
         lastUserMsg,
       ]
     }
+  } else if (projectPath && webSearchRequested) {
+    process.stdout.write(`[RouteDecision] codePlanner=skipped reason=web-search-selected\n`)
+  } else {
+    process.stdout.write(`[RouteDecision] codePlanner=skipped reason=no-project\n`)
+  }
+
+  if (lastUserMsg && webSearchPrompt) {
+    enrichedMessages = [
+      ...enrichedMessages.slice(0, -1),
+      { role: 'system' as const, content: webSearchPrompt },
+      lastUserMsg,
+    ]
   }
 
   // 设置 SSE 响应头
-  res.setHeader('Content-Type', 'text/event-stream')
-  res.setHeader('Cache-Control', 'no-cache')
-  res.setHeader('Connection', 'keep-alive')
-  res.flushHeaders()
+  ensureChatStream(res)
+  writeChatEvent(res, { status: 'waiting_model', done: false })
 
   // 调试：记录发送给 Ollama 的消息长度
   const totalChars = enrichedMessages.reduce((sum, m) => sum + (m.content?.length || 0), 0)
@@ -862,10 +1048,10 @@ router.post('/', async (req, res) => {
 
   try {
     if (provider === 'openai') {
-      await streamOpenAI(res, enrichedMessages, model, baseUrl!, apiKey!, abortController, isClientDisconnected, endpoint || '/chat/completions', projectPath)
+      await streamOpenAI(res, enrichedMessages, model, baseUrl!, apiKey!, abortController, isClientDisconnected, endpoint || '/chat/completions', projectPath, webCitationUrls)
     } else {
       const host = ollamaHost || DEFAULT_OLLAMA_HOST
-      await streamOllama(res, enrichedMessages, model, host, abortController, isClientDisconnected, projectPath)
+      await streamOllama(res, enrichedMessages, model, host, abortController, isClientDisconnected, projectPath, webCitationUrls)
     }
   } catch (err: any) {
     if (clientDisconnected || err.name === 'AbortError') return

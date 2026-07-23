@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import {
   Settings,
   User,
@@ -29,13 +29,35 @@ import {
 } from 'lucide-react'
 import { useModelStore } from '@/stores/modelStore'
 import { useUIStore } from '@/stores/uiStore'
+import { useChatStore } from '@/stores/chatStore'
 import styles from './SettingsPanel.module.scss'
 
-type SettingsTab = 'general' | 'model' | 'imessage' | 'theme'
+type SettingsTab = 'general' | 'model' | 'search' | 'imessage' | 'theme'
+
+interface IMessageRecentMessage {
+  id: number
+  sourceRowId?: number
+  text: string
+  handle: string | null
+  contactName?: string
+  service: string | null
+  isFromMe: boolean
+  date: string | null
+  draft?: string
+  draftStatus?: 'idle' | 'generating' | 'ready' | 'error'
+  draftError?: string
+}
+
+interface IMessageContactProfile {
+  name: string
+  phones: string[]
+  emails: string[]
+}
 
 const TABS: { key: SettingsTab; label: string; icon: React.ReactNode }[] = [
   { key: 'general', label: '通用设置', icon: <Settings size={18} /> },
   { key: 'model', label: '模型配置', icon: <Cpu size={18} /> },
+  { key: 'search', label: '联网搜索', icon: <Globe size={18} /> },
   { key: 'imessage', label: 'iMessage 检测', icon: <MessageCircle size={18} /> },
   { key: 'theme', label: '主题设置', icon: <Palette size={18} /> },
 ]
@@ -155,6 +177,11 @@ export default function SettingsPanel() {
   const [newProviderName, setNewProviderName] = useState('')
   const [newProvider, setNewProvider] = useState({ baseUrl: '', apiKey: '' })
 
+  // Search
+  const [tavilyApiKey, setTavilyApiKey] = useState('')
+  const [tavilyStatus, setTavilyStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle')
+  const [tavilyResult, setTavilyResult] = useState('')
+
   // 新增模型表单（包含能力配置）
   const [showAddModel, setShowAddModel] = useState(false)
   const [newModel, setNewModel] = useState({
@@ -175,6 +202,8 @@ export default function SettingsPanel() {
   // 启动时加载持久化配置
   useEffect(() => {
     loadAll()
+    loadTavilyConfig()
+    loadIMessageConfig()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   const [ollamaStatus, setOllamaStatus] = useState<'connected' | 'disconnected' | 'scanning'>('disconnected')
@@ -182,11 +211,22 @@ export default function SettingsPanel() {
 
   // iMessage
   const [imsgEnabled, setImsgEnabled] = useState(false)
-  const [imsgStatus] = useState<'connected' | 'disconnected' | 'error'>('disconnected')
+  const [imsgStatus, setImsgStatus] = useState<'connected' | 'disconnected' | 'error' | 'scanning'>('disconnected')
   const [imsgFrequency, setImsgFrequency] = useState(5)
   const [imsgFilter, setImsgFilter] = useState(true)
   const [imsgLog, setImsgLog] = useState(false)
+  const [imsgDraftReply, setImsgDraftReply] = useState(false)
   const [imsgAutoReply, setImsgAutoReply] = useState(false)
+  const [imsgContactProfiles, setImsgContactProfiles] = useState<IMessageContactProfile[]>([])
+  const [showIMessageContactModal, setShowIMessageContactModal] = useState(false)
+  const [imsgContactForm, setImsgContactForm] = useState({ name: '', phone: '', email: '' })
+  const [imsgResult, setImsgResult] = useState('')
+  const [imsgMessages, setImsgMessages] = useState<IMessageRecentMessage[]>([])
+  const imsgCursorRef = useRef(0)
+  const imsgPollingRef = useRef(false)
+  const appendIMessageIncoming = useChatStore((s) => s.appendIMessageIncoming)
+  const pushIMessageDraft = useChatStore((s) => s.pushIMessageDraft)
+  const mergeIMessageContactConversations = useChatStore((s) => s.mergeIMessageContactConversations)
 
   // Theme
   const [selectedTheme, setSelectedTheme] = useState(0)
@@ -233,6 +273,7 @@ export default function SettingsPanel() {
     connected: { text: '已连接', color: '#10b981' },
     disconnected: { text: '未连接', color: '#666' },
     error: { text: '连接错误', color: '#f43f5e' },
+    scanning: { text: '检测中', color: '#f59e0b' },
   }
 
   const renderGeneral = () => (
@@ -363,6 +404,345 @@ export default function SettingsPanel() {
     })
     setShowAddModel(false)
   }
+
+  const loadTavilyConfig = async () => {
+    try {
+      const resp = await fetch('http://localhost:3900/api/config')
+      const data = await resp.json()
+      if (data.success) {
+        setTavilyApiKey(data.config?.tavily?.apiKey || '')
+      }
+    } catch {
+      // server not running, ignore
+    }
+  }
+
+  const saveTavilyConfig = async (apiKey = tavilyApiKey) => {
+    const trimmed = apiKey.trim()
+    const resp = await fetch('http://localhost:3900/api/config', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tavily: { apiKey: trimmed } }),
+    })
+    if (!resp.ok) {
+      throw new Error(await resp.text())
+    }
+  }
+
+  const handleTestTavily = async () => {
+    const key = tavilyApiKey.trim()
+    if (!key) {
+      setTavilyStatus('error')
+      setTavilyResult('请先填写 Tavily API Key')
+      return
+    }
+
+    setTavilyStatus('testing')
+    setTavilyResult('')
+    try {
+      await saveTavilyConfig(key)
+      const resp = await fetch('http://localhost:3900/api/config/test-tavily', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: key }),
+      })
+      const data = await resp.json()
+      if (data.success) {
+        setTavilyStatus('success')
+        setTavilyResult('Tavily 连接成功，API Key 可用')
+      } else {
+        setTavilyStatus('error')
+        setTavilyResult(data.error || 'Tavily 检测失败')
+      }
+    } catch {
+      setTavilyStatus('error')
+      setTavilyResult('无法连接到后端服务')
+    }
+  }
+
+  const loadIMessageConfig = async () => {
+    try {
+      const resp = await fetch('http://localhost:3900/api/config')
+      const data = await resp.json()
+      if (!data.success) return
+      const cfg = data.config?.imessage || {}
+      setImsgEnabled(Boolean(cfg.enabled))
+      setImsgFrequency(typeof cfg.frequencySec === 'number' ? cfg.frequencySec : 5)
+      const legacyContacts = Array.isArray(cfg.contacts) ? cfg.contacts : []
+      const profiles = Array.isArray(cfg.contactProfiles) && cfg.contactProfiles.length > 0
+        ? cfg.contactProfiles.map((profile: any) => ({
+            name: String(profile.name || '').trim(),
+            phones: Array.isArray(profile.phones) ? profile.phones.map(String).filter(Boolean) : [],
+            emails: Array.isArray(profile.emails) ? profile.emails.map(String).filter(Boolean) : [],
+          })).filter((profile: IMessageContactProfile) => profile.name)
+        : legacyContacts.map((item: string) => ({
+            name: item,
+            phones: /@/.test(item) ? [] : [item],
+            emails: /@/.test(item) ? [item] : [],
+          }))
+      setImsgContactProfiles(profiles)
+      setImsgFilter(cfg.smartFilter !== false)
+      setImsgDraftReply(Boolean(cfg.draftReply))
+      setImsgAutoReply(Boolean(cfg.autoReply))
+      setImsgLog(Boolean(cfg.logMessages))
+    } catch {
+      // server not running, ignore
+    }
+  }
+
+  const flattenIMessageProfiles = (profiles = imsgContactProfiles) => profiles
+    .flatMap(profile => [profile.name, ...profile.phones, ...profile.emails])
+    .map(item => item.trim())
+    .filter(Boolean)
+
+  const saveIMessageConfig = async (overrides: Partial<{
+    enabled: boolean
+    frequencySec: number
+    smartFilter: boolean
+    draftReply: boolean
+    autoReply: boolean
+    logMessages: boolean
+    contactProfiles: IMessageContactProfile[]
+  }> = {}) => {
+    const contactProfiles = overrides.contactProfiles ?? imsgContactProfiles
+    const contacts = flattenIMessageProfiles(contactProfiles)
+    const resp = await fetch('http://localhost:3900/api/config', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        imessage: {
+          enabled: overrides.enabled ?? imsgEnabled,
+          frequencySec: overrides.frequencySec ?? imsgFrequency,
+          contacts,
+          contactProfiles,
+          smartFilter: overrides.smartFilter ?? imsgFilter,
+          draftReply: overrides.draftReply ?? imsgDraftReply,
+          autoReply: overrides.autoReply ?? imsgAutoReply,
+          logMessages: overrides.logMessages ?? imsgLog,
+        },
+      }),
+    })
+    if (!resp.ok) throw new Error(await resp.text())
+  }
+
+  const resetIMessageContactForm = () => {
+    setImsgContactForm({ name: '', phone: '', email: '' })
+  }
+
+  const handleAddIMessageContact = async () => {
+    const name = imsgContactForm.name.trim()
+    const phone = imsgContactForm.phone.trim()
+    const email = imsgContactForm.email.trim()
+    if (!name) {
+      setImsgResult('联系人称呼不能为空')
+      return
+    }
+    if (!phone && !email) {
+      setImsgResult('至少填写手机号或邮箱')
+      return
+    }
+
+    const nextProfiles = [
+      ...imsgContactProfiles.filter(profile => profile.name !== name),
+      {
+        name,
+        phones: phone ? [phone] : [],
+        emails: email ? [email] : [],
+      },
+    ]
+    setImsgContactProfiles(nextProfiles)
+    await saveIMessageConfig({ contactProfiles: nextProfiles })
+    await mergeIMessageContactConversations(nextProfiles[nextProfiles.length - 1])
+    resetIMessageContactForm()
+    setShowIMessageContactModal(false)
+    setImsgResult(`已添加联系人：${name}`)
+  }
+
+  const handleRemoveIMessageContact = async (name: string) => {
+    const nextProfiles = imsgContactProfiles.filter(profile => profile.name !== name)
+    setImsgContactProfiles(nextProfiles)
+    await saveIMessageConfig({ contactProfiles: nextProfiles })
+  }
+
+  const primeIMessageCursor = async () => {
+    const resp = await fetch('http://localhost:3900/api/imessage/cursor')
+    const data = await resp.json()
+    if (!data.success) {
+      setImsgStatus('error')
+      setImsgResult(data.status?.hint || data.error || 'iMessage 游标初始化失败')
+      return false
+    }
+
+    imsgCursorRef.current = typeof data.latestId === 'number' ? data.latestId : 0
+    setImsgStatus('connected')
+    if (!imsgResult) {
+      setImsgResult('监听已就绪，后续只显示新收到的消息')
+    }
+    return true
+  }
+
+  const generateIMessageDraft = async (message: IMessageRecentMessage) => {
+    setImsgMessages(prev => prev.map(item => item.id === message.id
+      ? { ...item, draftStatus: 'generating', draftError: undefined }
+      : item
+    ))
+
+    try {
+      const resp = await fetch('http://localhost:3900/api/imessage/draft', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: message.text,
+          contact: message.handle,
+          messageId: message.id,
+        }),
+      })
+      const data = await resp.json()
+      if (!data.success) {
+        throw new Error(data.error || '草稿生成失败')
+      }
+
+      setImsgMessages(prev => prev.map(item => item.id === message.id
+        ? { ...item, draftStatus: 'ready', draft: data.draft || '好的，我稍后回复你。' }
+        : item
+      ))
+      await pushIMessageDraft(message.contactName || message.handle || '未知联系人', data.draft || '好的，我稍后回复你。')
+    } catch (err: any) {
+      setImsgMessages(prev => prev.map(item => item.id === message.id
+        ? { ...item, draftStatus: 'error', draftError: err?.message || '草稿生成失败' }
+        : item
+      ))
+    }
+  }
+
+  const pollIMessage = async () => {
+    if (imsgPollingRef.current) return
+    imsgPollingRef.current = true
+    try {
+      if (imsgCursorRef.current <= 0) {
+        await primeIMessageCursor()
+        return
+      }
+
+      const query = new URLSearchParams({
+        limit: '20',
+      })
+
+      const resp = await fetch(`http://localhost:3900/api/imessage/poll?${query.toString()}`)
+      const data = await resp.json()
+      if (!data.success) {
+        setImsgStatus('error')
+        setImsgResult(data.error || 'iMessage 监听失败')
+        return
+      }
+
+      if (typeof data.latestId === 'number') {
+        imsgCursorRef.current = Math.max(imsgCursorRef.current, data.latestId)
+      }
+
+      const incoming = Array.isArray(data.messages) ? data.messages as IMessageRecentMessage[] : []
+      if (incoming.length > 0) {
+        const maxId = Math.max(...incoming.map(message => message.id))
+        imsgCursorRef.current = Math.max(imsgCursorRef.current, maxId)
+        const preparedIncoming = incoming.map(message => ({
+          ...message,
+          draftStatus: imsgDraftReply ? 'generating' as const : 'idle' as const,
+        }))
+        setImsgMessages(prev => {
+          const seen = new Set<number>()
+          return [...preparedIncoming.slice().reverse(), ...prev]
+            .filter(message => {
+              if (seen.has(message.id)) return false
+              seen.add(message.id)
+              return true
+            })
+            .slice(0, 20)
+        })
+        setImsgResult(`捕获到 ${incoming.length} 条新消息`)
+        for (const message of incoming) {
+          appendIMessageIncoming({
+            id: message.sourceRowId || message.id,
+            text: message.text,
+            handle: message.contactName || message.handle,
+            date: message.date,
+          })
+        }
+        if (imsgDraftReply) {
+          for (const message of incoming) {
+            generateIMessageDraft(message)
+          }
+        }
+      } else if ((data.candidateCount ?? 0) > 0 && (data.filteredCount ?? 0) > 0) {
+        setImsgResult(`发现 ${data.candidateCount} 条新消息，但 ${data.filteredCount} 条未命中联系人档案`)
+      } else if ((data.scannedCount ?? 0) > 0 && (data.insertedCount ?? 0) > 0) {
+        setImsgResult(`扫描到 ${data.insertedCount} 条新记录，但没有命中联系人档案`)
+      } else if ((data.scannedCount ?? 0) > 0) {
+        setImsgResult(`扫描到 ${data.scannedCount} 条记录，但没有新增可处理消息`)
+      }
+      setImsgStatus('connected')
+    } catch {
+      setImsgStatus('error')
+      setImsgResult('无法连接到后端 iMessage 监听服务')
+    } finally {
+      imsgPollingRef.current = false
+    }
+  }
+
+  const handleTestIMessage = async () => {
+    setImsgStatus('scanning')
+    setImsgResult('')
+    setImsgMessages([])
+    try {
+      await saveIMessageConfig()
+      const resp = await fetch('http://localhost:3900/api/imessage/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      })
+      const data = await resp.json()
+      if (data.success) {
+        setImsgStatus('connected')
+        setImsgResult(`Messages 数据库可读，最近可解析文本消息 ${data.messages?.length ?? 0} 条`)
+        setImsgMessages(data.messages || [])
+        imsgCursorRef.current = typeof data.latestId === 'number'
+          ? data.latestId
+          : Math.max(0, ...(data.messages || []).map((message: IMessageRecentMessage) => message.id))
+      } else {
+        setImsgStatus('error')
+        setImsgResult(data.status?.hint || data.error || 'iMessage 检测失败')
+      }
+    } catch {
+      setImsgStatus('error')
+      setImsgResult('无法连接到后端服务')
+    }
+  }
+
+  useEffect(() => {
+    if (!imsgEnabled) return
+
+    let disposed = false
+    const intervalMs = Math.max(1, Math.min(60, imsgFrequency)) * 1000
+
+    const start = async () => {
+      await saveIMessageConfig().catch(() => {})
+      if (disposed) return
+      await primeIMessageCursor()
+      if (disposed) return
+      await pollIMessage()
+    }
+
+    start()
+    const timer = window.setInterval(() => {
+      if (!disposed) {
+        pollIMessage()
+      }
+    }, intervalMs)
+
+    return () => {
+      disposed = true
+      window.clearInterval(timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [imsgEnabled, imsgFrequency, imsgContactProfiles, imsgDraftReply])
 
   const renderOnlineModels = () => {
     const providerNames = Object.keys(providers)
@@ -874,6 +1254,62 @@ export default function SettingsPanel() {
     </div>
   )
 
+  const renderSearch = () => (
+    <div className={styles.section}>
+      <h3 className={styles.sectionTitle}>
+        <Globe size={16} /> Tavily 搜索
+      </h3>
+      <p className={styles.sectionDesc}>
+        配置 Tavily API Key 后，后续 SearchRuntime 会使用它进行联网搜索。密钥只保存在本机 ~/.roven/config.json。
+      </p>
+
+      <div className={styles.field}>
+        <label className={styles.label}>Tavily API Key</label>
+        <input
+          className={styles.input}
+          type="password"
+          value={tavilyApiKey}
+          onChange={(e) => {
+            setTavilyApiKey(e.target.value)
+            setTavilyStatus('idle')
+            setTavilyResult('')
+          }}
+          onBlur={() => saveTavilyConfig().catch(() => {})}
+          placeholder="tvly-..."
+        />
+        <span className={styles.fieldHint}>检测时会自动保存；不会写入项目仓库。</span>
+      </div>
+
+      <div className={styles.btnRow}>
+        <button
+          className={styles.primaryBtn}
+          onClick={handleTestTavily}
+          disabled={tavilyStatus === 'testing' || !tavilyApiKey.trim()}
+        >
+          {tavilyStatus === 'testing' ? (
+            <><Loader2 size={14} className={styles.spin} /> 检测中</>
+          ) : (
+            <><Zap size={14} /> 检测连接</>
+          )}
+        </button>
+      </div>
+
+      {tavilyStatus !== 'idle' && tavilyStatus !== 'testing' && (
+        <div className={styles.statusCard} style={{ marginTop: 12 }}>
+          <div className={styles.statusDot} style={{
+            background: tavilyStatus === 'success' ? '#10b981' : '#f43f5e',
+          }} />
+          <div className={styles.statusInfo}>
+            <span className={styles.statusText}>
+              {tavilyStatus === 'success' ? '检测成功' : '检测失败'}
+            </span>
+            <span className={styles.statusDesc}>{tavilyResult}</span>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+
   const renderIMessage = () => (
     <div className={styles.section}>
       <h3 className={styles.sectionTitle}>
@@ -888,40 +1324,243 @@ export default function SettingsPanel() {
             {imsgEnabled ? '正在监听 iMessage 消息' : 'iMessage 检测未启用'}
           </span>
         </div>
-        <button className={styles.primaryBtn}>
-          {imsgStatus === 'disconnected' ? '连接' : '断开'}
+        <button
+          className={styles.primaryBtn}
+          onClick={handleTestIMessage}
+          disabled={imsgStatus === 'scanning'}
+        >
+          {imsgStatus === 'scanning' ? (
+            <><Loader2 size={14} className={styles.spin} /> 检测中</>
+          ) : (
+            imsgStatus === 'connected' ? '重新检测' : '检测连接'
+          )}
         </button>
       </div>
 
-      <ToggleRow label="启用检测" desc="开启后可接收并分析 iMessage 消息" value={imsgEnabled} onChange={setImsgEnabled} />
+      {imsgResult && (
+        <div className={styles.statusCard} style={{ marginTop: 12 }}>
+          <div className={styles.statusDot} style={{
+            background: imsgStatus === 'connected' ? '#10b981' : '#f43f5e',
+          }} />
+          <div className={styles.statusInfo}>
+            <span className={styles.statusText}>
+              {imsgStatus === 'connected' ? '检测成功' : '检测失败'}
+            </span>
+            <span className={styles.statusDesc}>{imsgResult}</span>
+          </div>
+        </div>
+      )}
+
+      <ToggleRow
+        label="启用检测"
+        desc="开启后轮询读取新收到的 iMessage；当前阶段只监听，不自动发送"
+        value={imsgEnabled}
+        onChange={(value) => {
+          setImsgEnabled(value)
+          if (!value) {
+            saveIMessageConfig({ enabled: value }).catch(() => {})
+          }
+        }}
+      />
 
       <h3 className={styles.sectionTitle}>
         <Sliders size={16} /> 检测配置
       </h3>
-      <SliderRow label="检测频率" value={imsgFrequency} min={1} max={60} step={1} unit="秒" onChange={setImsgFrequency} />
+      <SliderRow
+        label="监听频率"
+        value={imsgFrequency}
+        min={1}
+        max={60}
+        step={1}
+        unit="秒"
+        onChange={(value) => {
+          setImsgFrequency(value)
+          saveIMessageConfig({ frequencySec: value }).catch(() => {})
+        }}
+      />
 
       <div className={styles.field}>
-        <label className={styles.label}>监听联系人</label>
-        <input className={styles.input} placeholder="全部联系人（留空检测所有）" />
-        <span className={styles.fieldHint}>多个联系人用逗号分隔</span>
+        <div className={styles.contactHeader}>
+          <label className={styles.label}>监听联系人</label>
+          <button
+            className={styles.secondaryBtn}
+            type="button"
+            onClick={() => {
+              resetIMessageContactForm()
+              setShowIMessageContactModal(true)
+            }}
+          >
+            <Plus size={14} /> 添加联系人
+          </button>
+        </div>
+        <div className={styles.contactList}>
+          {imsgContactProfiles.length === 0 ? (
+            <div className={styles.contactEmpty}>未添加联系人；添加后按“称呼”统一创建 iMessage 会话</div>
+          ) : (
+            imsgContactProfiles.map(profile => (
+              <div className={styles.contactItem} key={profile.name}>
+                <div className={styles.contactInfo}>
+                  <span className={styles.contactName}>{profile.name}</span>
+                  <span className={styles.contactMeta}>
+                    {[...profile.phones, ...profile.emails].filter(Boolean).join(' / ') || '未设置账号'}
+                  </span>
+                </div>
+                <button
+                  className={styles.iconBtn}
+                  type="button"
+                  onClick={() => handleRemoveIMessageContact(profile.name).catch(() => {})}
+                  title="移除联系人"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+        <span className={styles.fieldHint}>同一个人的手机号和邮箱会归并到同一个“iMessage · 称呼”会话。</span>
       </div>
 
       <h3 className={styles.sectionTitle}>
         <Shield size={16} /> 过滤与响应
       </h3>
-      <ToggleRow label="智能过滤" desc="自动过滤垃圾信息和广告" value={imsgFilter} onChange={setImsgFilter} />
-      <ToggleRow label="自动回复" desc="使用 AI 生成回复建议" value={imsgAutoReply} onChange={setImsgAutoReply} />
-      <ToggleRow label="消息日志" desc="记录所有检测到的消息" value={imsgLog} onChange={setImsgLog} />
+      <ToggleRow
+        label="智能过滤"
+        desc="预留：后续用于过滤垃圾信息和广告"
+        value={imsgFilter}
+        onChange={(value) => {
+          setImsgFilter(value)
+          saveIMessageConfig({ smartFilter: value }).catch(() => {})
+        }}
+      />
+      <ToggleRow
+        label="生成回复草稿"
+        desc="新消息捕获后调用当前模型生成草稿；不会自动发送"
+        value={imsgDraftReply}
+        onChange={(value) => {
+          setImsgDraftReply(value)
+          saveIMessageConfig({ draftReply: value }).catch(() => {})
+        }}
+      />
+      <ToggleRow
+        label="自动回复"
+        desc="预留：当前不会自动发送消息"
+        value={imsgAutoReply}
+        onChange={(value) => {
+          setImsgAutoReply(value)
+          saveIMessageConfig({ autoReply: value }).catch(() => {})
+        }}
+      />
+      <ToggleRow
+        label="消息日志"
+        desc="预留：后续用于记录监听事件"
+        value={imsgLog}
+        onChange={(value) => {
+          setImsgLog(value)
+          saveIMessageConfig({ logMessages: value }).catch(() => {})
+        }}
+      />
 
       <h3 className={styles.sectionTitle}>
         <Bell size={16} /> 最近检测
       </h3>
       <div className={styles.logList}>
-        <div className={styles.logItem}>
-          <span className={styles.logTime}>--:--</span>
-          <span className={styles.logText}>暂无检测记录</span>
-        </div>
+        {imsgMessages.length === 0 ? (
+          <div className={styles.logItem}>
+            <span className={styles.logTime}>--:--</span>
+            <span className={styles.logText}>暂无新消息记录</span>
+          </div>
+        ) : (
+          imsgMessages.map((message) => (
+            <div className={styles.logItem} key={message.id}>
+              <span className={styles.logTime}>
+                {message.date ? new Date(message.date).toLocaleTimeString() : '--:--'}
+              </span>
+              <div className={styles.logBody}>
+                <span className={styles.logText}>
+                  {message.isFromMe ? '我' : message.handle || '未知联系人'}：{message.text}
+                </span>
+                {message.draftStatus === 'generating' && (
+                  <span className={styles.draftText}>正在生成回复草稿...</span>
+                )}
+                {message.draftStatus === 'ready' && message.draft && (
+                  <span className={styles.draftText}>草稿：{message.draft}</span>
+                )}
+                {message.draftStatus === 'error' && (
+                  <span className={styles.draftError}>草稿失败：{message.draftError || '未知错误'}</span>
+                )}
+              </div>
+            </div>
+          ))
+        )}
       </div>
+
+      {showIMessageContactModal && (
+        <div className={styles.modalBackdrop}>
+          <div className={styles.modalCard}>
+            <div className={styles.modalHeader}>
+              <span>添加 iMessage 联系人</span>
+              <button
+                className={styles.iconBtn}
+                type="button"
+                onClick={() => {
+                  resetIMessageContactForm()
+                  setShowIMessageContactModal(false)
+                }}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className={styles.field}>
+              <label className={styles.label}>称呼</label>
+              <input
+                className={styles.input}
+                value={imsgContactForm.name}
+                onChange={(e) => setImsgContactForm(prev => ({ ...prev, name: e.target.value }))}
+                placeholder="例如：张三"
+              />
+            </div>
+            <div className={styles.field}>
+              <label className={styles.label}>手机号</label>
+              <input
+                className={styles.input}
+                value={imsgContactForm.phone}
+                onChange={(e) => setImsgContactForm(prev => ({ ...prev, phone: e.target.value }))}
+                placeholder="+86 138..."
+              />
+            </div>
+            <div className={styles.field}>
+              <label className={styles.label}>邮箱</label>
+              <input
+                className={styles.input}
+                value={imsgContactForm.email}
+                onChange={(e) => setImsgContactForm(prev => ({ ...prev, email: e.target.value }))}
+                placeholder="name@example.com"
+              />
+            </div>
+            <div className={styles.modalActions}>
+              <button
+                className={styles.secondaryBtn}
+                type="button"
+                onClick={() => {
+                  resetIMessageContactForm()
+                  setShowIMessageContactModal(false)
+                }}
+              >
+                取消
+              </button>
+              <button
+                className={styles.primaryBtn}
+                type="button"
+                onClick={() => handleAddIMessageContact().catch((err) => {
+                  setImsgResult(err?.message || '添加联系人失败')
+                })}
+              >
+                确定
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 
@@ -978,6 +1617,7 @@ export default function SettingsPanel() {
     switch (activeTab) {
       case 'general': return renderGeneral()
       case 'model': return renderModel()
+      case 'search': return renderSearch()
       case 'imessage': return renderIMessage()
       case 'theme': return renderTheme()
     }

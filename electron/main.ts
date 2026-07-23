@@ -1,4 +1,4 @@
-import { app, BrowserWindow, nativeImage, ipcMain, dialog } from 'electron'
+import { app, BrowserWindow, nativeImage, ipcMain, dialog, shell } from 'electron'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -14,6 +14,11 @@ const iconPath = path.join(process.env.VITE_PUBLIC!, 'logo.png')
 let win: BrowserWindow | null
 
 const VITE_DEV_SERVER_URL = process.env['VITE_DEV_SERVER_URL']
+
+function isAppUrl(url: string): boolean {
+  if (VITE_DEV_SERVER_URL && url.startsWith(VITE_DEV_SERVER_URL)) return true
+  return url.startsWith('file://')
+}
 
 function createWindow() {
   // macOS Dock 图标
@@ -38,6 +43,20 @@ function createWindow() {
 
   win.webContents.on('did-finish-load', () => {
     win?.webContents.send('main-process-message', new Date().toLocaleString())
+  })
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (!isAppUrl(url)) {
+      shell.openExternal(url)
+      return { action: 'deny' }
+    }
+    return { action: 'allow' }
+  })
+
+  win.webContents.on('will-navigate', (event, url) => {
+    if (isAppUrl(url)) return
+    event.preventDefault()
+    shell.openExternal(url)
   })
 
   if (VITE_DEV_SERVER_URL) {
@@ -67,6 +86,12 @@ ipcMain.handle('select-folder', async () => {
   })
   if (result.canceled || result.filePaths.length === 0) return null
   return result.filePaths[0]
+})
+
+ipcMain.handle('open-external', async (_event, url: string) => {
+  if (!/^https?:\/\//i.test(url)) return false
+  await shell.openExternal(url)
+  return true
 })
 
 app.whenReady().then(createWindow)

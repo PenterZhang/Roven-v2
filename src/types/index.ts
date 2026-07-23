@@ -87,6 +87,7 @@ export interface Message {
   role: 'user' | 'assistant' | 'system'
   content: MessageContent
   thinking?: string
+  status?: 'checking_sources' | 'searching' | 'waiting_model'
   action?: ActionState
   timestamp: number
 }
@@ -97,4 +98,5 @@ export interface Conversation {
   messages: Message[]
   createdAt: number
   updatedAt: number
+  kind?: 'chat' | 'imessage'
 }

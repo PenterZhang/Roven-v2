@@ -1,9 +1,9 @@
 import { useState, useRef, useCallback, useEffect, type KeyboardEvent, type ChangeEvent } from 'react'
-import { Send, Plus, FileText, Image, FileCode, X, ChevronDown, Check, HardDrive, Cpu, FolderOpen, Cloud } from 'lucide-react'
-import { useChatStore } from '@/stores/chatStore'
+import { Send, Plus, FileText, Image, FileCode, X, ChevronDown, Check, HardDrive, Cpu, FolderOpen, Cloud, Globe } from 'lucide-react'
+import { isIMessageConversationId, useChatStore } from '@/stores/chatStore'
 import { useDraftStore, type AttachedFile, type GenQuality, type GenAspectRatio, type GenDuration, type GenFrameRate } from '@/stores/draftStore'
 import { useModelStore } from '@/stores/modelStore'
-import { runtimeApi } from '@/utils/api'
+import { imessageApi, runtimeApi } from '@/utils/api'
 import { readFileAsDataURL, isImageFile } from '@/utils/media'
 import styles from './MessageInput.module.scss'
 
@@ -72,10 +72,18 @@ function getFileIcon(name: string, type?: string) {
   return <FileText size={14} />
 }
 
+function parseIMessageContactName(title: string | undefined): string {
+  return (title ?? '')
+    .replace(/^iMessage\s*·\s*/, '')
+    .trim()
+}
+
 export default function MessageInput() {
   const [showAddMenu, setShowAddMenu] = useState(false)
   const [showModelPicker, setShowModelPicker] = useState(false)
   const [isComposing, setIsComposing] = useState(false)
+  const [webSearchEnabled, setWebSearchEnabled] = useState(false)
+  const [isSendingIMessage, setIsSendingIMessage] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
@@ -88,9 +96,12 @@ export default function MessageInput() {
   const setGenSettings = useDraftStore((s) => s.setGenSettings)
 
   const sendMessage = useChatStore((s) => s.sendMessage)
+  const appendIMessageOutgoing = useChatStore((s) => s.appendIMessageOutgoing)
   const stopConversation = useChatStore((s) => s.stopConversation)
   const isStreaming = useChatStore((s) => s.isStreaming)
   const currentId = useChatStore((s) => s.currentId)
+  const currentConversation = useChatStore((s) => s.currentConversation())
+  const isIMessageConversation = Boolean(currentId && isIMessageConversationId(currentId))
 
   const {
     currentInputText,
@@ -169,6 +180,30 @@ export default function MessageInput() {
 
   const handleSend = useCallback(async () => {
     const trimmed = currentInputText.trim()
+    if (isIMessageConversation) {
+      if (!trimmed || isSendingIMessage) return
+      const contactName = parseIMessageContactName(currentConversation?.title)
+      if (!contactName) {
+        window.alert('无法识别当前 iMessage 联系人')
+        return
+      }
+      try {
+        setIsSendingIMessage(true)
+        const result = await imessageApi.send({ contactName, text: trimmed })
+        updateInputText('')
+        if (textareaRef.current) textareaRef.current.style.height = 'auto'
+        await saveDraftImmediate()
+        await appendIMessageOutgoing({ handle: contactName, text: trimmed, date: new Date().toISOString() })
+        if (!result.success) {
+          window.alert('iMessage 发送状态未知')
+        }
+      } catch (err: any) {
+        window.alert(`iMessage 发送失败：${err?.message ?? '未知错误'}`)
+      } finally {
+        setIsSendingIMessage(false)
+      }
+      return
+    }
     if (!trimmed && currentAttachedFiles.length === 0 && !projectFolder) return
     if (isStreaming) return
 
@@ -183,8 +218,21 @@ export default function MessageInput() {
     // 立即保存空草稿到后端，防止 sendMessage 切换会话后 loadDraft 拉到旧数据
     await saveDraftImmediate()
 
-    await sendMessage(parts.join(''))
-  }, [currentInputText, currentAttachedFiles, projectFolder, isStreaming, sendMessage, updateInputText, saveDraftImmediate])
+    await sendMessage(parts.join(''), { webSearchMode: webSearchEnabled ? 'force' : 'auto' })
+  }, [
+    currentInputText,
+    currentAttachedFiles,
+    projectFolder,
+    isStreaming,
+    isIMessageConversation,
+    isSendingIMessage,
+    currentConversation?.title,
+    sendMessage,
+    appendIMessageOutgoing,
+    updateInputText,
+    saveDraftImmediate,
+    webSearchEnabled,
+  ])
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !isComposing) {
@@ -462,7 +510,9 @@ export default function MessageInput() {
         <textarea
           ref={textareaRef}
           className={styles.textarea}
-          placeholder="输入消息... (Enter 发送, Shift+Enter 换行，可粘贴图片)"
+          placeholder={isIMessageConversation
+            ? '输入 iMessage 回复；点击发送后通过 Messages 发出'
+            : '输入消息...（可用“联网搜索：...”；Enter 发送，Shift+Enter 换行，可粘贴图片）'}
           value={currentInputText}
           rows={4}
           onChange={handleTextChange}
@@ -474,6 +524,16 @@ export default function MessageInput() {
 
         {/* 右下角 */}
         <div className={styles.rightActions}>
+          <button
+            className={`${styles.webSearchBtn} ${webSearchEnabled ? styles.webSearchBtnActive : ''}`}
+            onClick={() => setWebSearchEnabled(v => !v)}
+            title={webSearchEnabled ? '联网搜索已开启' : '开启联网搜索'}
+            type="button"
+          >
+            <Globe size={14} />
+            <span>联网</span>
+          </button>
+
           {/* 模型选择器 */}
           <div className={styles.modelPicker} ref={modelPickerRef}>
             <button
@@ -548,8 +608,11 @@ export default function MessageInput() {
           ) : (
             <button
               className={styles.sendBtn}
-              disabled={!currentInputText.trim() && currentAttachedFiles.length === 0}
+              disabled={isIMessageConversation
+                ? (isSendingIMessage || !currentInputText.trim())
+                : (!currentInputText.trim() && currentAttachedFiles.length === 0)}
               onClick={handleSend}
+              title={isIMessageConversation ? (isSendingIMessage ? '正在发送 iMessage' : '发送 iMessage') : '发送'}
             >
               <Send size={16} />
             </button>

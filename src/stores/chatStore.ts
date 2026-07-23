@@ -8,6 +8,23 @@ import { useDraftStore } from './draftStore'
 
 let nextId = 1
 const uid = () => `id-${nextId++}-${Date.now()}`
+const IMESSAGE_CONVERSATION_PREFIX = 'imessage-'
+
+function encodeIMessageHandle(handle: string): string {
+  const normalized = handle.trim() || 'unknown'
+  return btoa(unescape(encodeURIComponent(normalized)))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '')
+}
+
+export function isIMessageConversationId(id: string): boolean {
+  return id.startsWith(IMESSAGE_CONVERSATION_PREFIX)
+}
+
+export function imessageConversationId(handle: string): string {
+  return `${IMESSAGE_CONVERSATION_PREFIX}${encodeIMessageHandle(handle)}`
+}
 
 // 用于取消正在进行的流式请求
 let currentAbortController: AbortController | null = null
@@ -63,9 +80,14 @@ interface ChatState {
   createConversation: () => Promise<void>
   switchConversation: (id: string) => void
   deleteConversation: (id: string) => Promise<void>
-  sendMessage: (content: string) => Promise<void>
+  sendMessage: (content: string, options?: { webSearchMode?: 'off' | 'force' | 'auto' }) => Promise<void>
   stopConversation: () => void
   updateMessageAction: (messageId: string, action: ActionState | undefined) => void
+  ensureIMessageConversation: (handle: string) => Promise<string>
+  appendIMessageIncoming: (message: { id: number; text: string; handle: string | null; date: string | null }) => Promise<string>
+  appendIMessageOutgoing: (message: { text: string; handle: string | null; date?: string | null }) => Promise<string>
+  pushIMessageDraft: (handle: string, draft: string) => Promise<void>
+  mergeIMessageContactConversations: (contact: { name: string; phones?: string[]; emails?: string[] }) => Promise<void>
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
@@ -101,6 +123,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                 action: m.action,
                 timestamp: new Date(m.created_at).getTime(),
               })),
+              kind: isIMessageConversationId(detail.id) ? 'imessage' : 'chat',
               createdAt: new Date(conv.created_at).getTime(),
               updatedAt: new Date(conv.updated_at).getTime(),
             }
@@ -110,6 +133,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
               id: conv.id,
               title: conv.title,
               messages: [],
+              kind: isIMessageConversationId(conv.id) ? 'imessage' : 'chat',
               createdAt: new Date(conv.created_at).getTime(),
               updatedAt: new Date(conv.updated_at).getTime(),
             }
@@ -134,6 +158,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       id,
       title: '新对话',
       messages: [],
+      kind: 'chat',
       createdAt: Date.now(),
       updatedAt: Date.now(),
     }
@@ -157,6 +182,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   deleteConversation: async (id) => {
+    if (isIMessageConversationId(id)) return
+
     const { currentId, conversations } = get()
     const filtered = conversations.filter((c) => c.id !== id)
     const nextCurrentId = currentId === id ? filtered[0]?.id ?? null : currentId
@@ -181,7 +208,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  sendMessage: async (content) => {
+  sendMessage: async (content, sendOptions) => {
     let { currentId, conversations } = get()
 
     // 没有会话时自动创建
@@ -191,6 +218,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         id,
         title: '新对话',
         messages: [],
+        kind: 'chat',
         createdAt: Date.now(),
         updatedAt: Date.now(),
       }
@@ -541,8 +569,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     try {
       const streamOptions = isOnline
-        ? { provider: 'openai' as const, baseUrl: provider!.baseUrl, apiKey: provider!.apiKey, endpoint: provider!.endpoints?.chat || '/chat/completions' }
-        : { provider: 'ollama' as const }
+        ? { provider: 'openai' as const, baseUrl: provider!.baseUrl, apiKey: provider!.apiKey, endpoint: provider!.endpoints?.chat || '/chat/completions', webSearchMode: sendOptions?.webSearchMode }
+        : { provider: 'ollama' as const, webSearchMode: sendOptions?.webSearchMode }
 
       // 用 rAF 合并高频 chunk，每帧只更新一次 UI
       let pendingContent = ''
@@ -566,6 +594,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
                           ...m,
                           content: m.content + addContent,
                           thinking: (m.thinking ?? '') + addThinking,
+                          status: undefined,
                         }
                       : m
                   ),
@@ -577,6 +606,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
 
       for await (const chunk of streamChat(historyMessages, model, streamOptions, abortController.signal, projectPath)) {
+        if (chunk.status) {
+          set((s) => ({
+            conversations: s.conversations.map((c) =>
+              c.id === currentId
+                ? {
+                    ...c,
+                    messages: c.messages.map((m) =>
+                      m.id === assistantMsg.id ? { ...m, status: chunk.status } : m
+                    ),
+                    updatedAt: Date.now(),
+                  }
+                : c
+            ),
+          }))
+        }
         if (chunk.content) {
           finalContent += chunk.content
           pendingContent += chunk.content
@@ -704,6 +748,189 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
     }
     } // end else (normal chat)
+  },
+
+  ensureIMessageConversation: async (handle) => {
+    const title = `iMessage · ${handle || '未知联系人'}`
+    const id = imessageConversationId(handle || 'unknown')
+    const existing = get().conversations.find((c) => c.id === id)
+    if (existing) return id
+
+    const conv: Conversation = {
+      id,
+      title,
+      messages: [],
+      kind: 'imessage',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }
+
+    set((s) => ({
+      conversations: [conv, ...s.conversations],
+      currentId: id,
+    }))
+    useDraftStore.getState().setCurrentDraft(id)
+
+    try {
+      await conversationApi.create(id, title)
+    } catch (err) {
+      // 如果后端已存在但前端尚未加载到，继续按本地会话处理。
+      console.error('Failed to create iMessage conversation:', err)
+    }
+    return id
+  },
+
+  appendIMessageIncoming: async (message) => {
+    if (/^(NSAttributedString|NSString|NSObject|NSDictionary|NSKeyedArchiver)$/i.test(message.text.trim())) {
+      return get().ensureIMessageConversation(message.handle || '未知联系人')
+    }
+    const handle = message.handle || '未知联系人'
+    const conversationId = await get().ensureIMessageConversation(handle)
+    const msgId = `imsg-${message.id}`
+    const content = `📩 ${handle}: ${message.text}`
+    const timestamp = message.date ? new Date(message.date).getTime() : Date.now()
+
+    set((s) => ({
+      currentId: conversationId,
+      conversations: s.conversations.map((c) => {
+        if (c.id !== conversationId) return c
+        if (c.messages.some((m) => m.id === msgId)) return c
+        return {
+          ...c,
+          updatedAt: Date.now(),
+          messages: [
+            ...c.messages,
+            {
+              id: msgId,
+              role: 'assistant',
+              content,
+              timestamp,
+            },
+          ],
+        }
+      }),
+    }))
+    useDraftStore.getState().setCurrentDraft(conversationId)
+
+    try {
+      await conversationApi.addMessage(conversationId, {
+        messageId: msgId,
+        role: 'assistant',
+        content,
+      })
+    } catch (err) {
+      console.error('Failed to persist iMessage incoming message:', err)
+    }
+
+    return conversationId
+  },
+
+  appendIMessageOutgoing: async (message) => {
+    const handle = message.handle || '未知联系人'
+    const conversationId = await get().ensureIMessageConversation(handle)
+    const msgId = `imsg-out-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const timestamp = message.date ? new Date(message.date).getTime() : Date.now()
+
+    set((s) => ({
+      currentId: conversationId,
+      conversations: s.conversations.map((c) => {
+        if (c.id !== conversationId) return c
+        return {
+          ...c,
+          updatedAt: Date.now(),
+          messages: [
+            ...c.messages,
+            {
+              id: msgId,
+              role: 'user',
+              content: message.text,
+              timestamp,
+            },
+          ],
+        }
+      }),
+    }))
+    useDraftStore.getState().setCurrentDraft(conversationId)
+
+    try {
+      await conversationApi.addMessage(conversationId, {
+        messageId: msgId,
+        role: 'user',
+        content: message.text,
+      })
+    } catch (err) {
+      console.error('Failed to persist iMessage outgoing message:', err)
+    }
+
+    return conversationId
+  },
+
+  pushIMessageDraft: async (handle, draft) => {
+    const conversationId = await get().ensureIMessageConversation(handle || 'unknown')
+    set({ currentId: conversationId })
+    const draftStore = useDraftStore.getState()
+    draftStore.setCurrentDraft(conversationId)
+    draftStore.updateInputText(draft)
+    await draftStore.saveDraftImmediate()
+  },
+
+  mergeIMessageContactConversations: async (contact) => {
+    const name = contact.name.trim()
+    if (!name) return
+    const targetId = imessageConversationId(name)
+    const aliases = [name, ...(contact.phones ?? []), ...(contact.emails ?? [])]
+      .map(item => item.trim())
+      .filter(Boolean)
+    const sourceIds = Array.from(new Set(aliases.map(imessageConversationId)))
+      .filter(id => id !== targetId)
+    if (sourceIds.length === 0) return
+
+    try {
+      await conversationApi.mergeIMessageConversations({
+        targetId,
+        targetTitle: `iMessage · ${name}`,
+        sourceIds,
+      })
+
+      set((s) => {
+        const target = s.conversations.find(c => c.id === targetId)
+        const sources = s.conversations.filter(c => sourceIds.includes(c.id))
+        const mergedMessages = sources.flatMap(c => c.messages)
+        const filtered = s.conversations.filter(c => !sourceIds.includes(c.id))
+        if (target) {
+          return {
+            conversations: filtered.map(c => c.id === targetId
+              ? {
+                  ...c,
+                  title: `iMessage · ${name}`,
+                  messages: [...c.messages, ...mergedMessages]
+                    .filter((message, index, arr) => arr.findIndex(item => item.id === message.id) === index)
+                    .sort((a, b) => a.timestamp - b.timestamp),
+                  updatedAt: Date.now(),
+                }
+              : c),
+            currentId: s.currentId && sourceIds.includes(s.currentId) ? targetId : s.currentId,
+          }
+        }
+
+        return {
+          conversations: [
+            {
+              id: targetId,
+              title: `iMessage · ${name}`,
+              messages: mergedMessages.sort((a, b) => a.timestamp - b.timestamp),
+              kind: 'imessage',
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            },
+            ...filtered,
+          ],
+          currentId: s.currentId && sourceIds.includes(s.currentId) ? targetId : s.currentId,
+        }
+      })
+    } catch (err) {
+      console.error('Failed to merge iMessage conversations:', err)
+    }
   },
 
   stopConversation: () => {

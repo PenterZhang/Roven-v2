@@ -1,6 +1,6 @@
-import { useChatStore } from '@/stores/chatStore'
+import { isIMessageConversationId, useChatStore } from '@/stores/chatStore'
 import { useUIStore } from '@/stores/uiStore'
-import { Plus, MessageSquare, Trash2, Sparkles, Settings } from 'lucide-react'
+import { Plus, MessageCircle, MessageSquare, Trash2, Sparkles, Settings } from 'lucide-react'
 import styles from './Sidebar.module.scss'
 
 export default function Sidebar() {
@@ -49,19 +49,23 @@ export default function Sidebar() {
               className={`${styles.item} ${conv.id === currentId && !settingsOpen ? styles.active : ''}`}
               onClick={() => handleSwitchConversation(conv.id)}
             >
-              <MessageSquare size={16} className={styles.itemIcon} />
+              {isIMessageConversationId(conv.id)
+                ? <MessageCircle size={16} className={styles.itemIcon} />
+                : <MessageSquare size={16} className={styles.itemIcon} />}
               <span className={styles.itemTitle}>{conv.title}</span>
-              <button
-                className={styles.deleteBtn}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  if (window.confirm('确定要删除这个对话吗？')) {
-                    deleteConversation(conv.id)
-                  }
-                }}
-              >
-                <Trash2 size={14} />
-              </button>
+              {!isIMessageConversationId(conv.id) && (
+                <button
+                  className={styles.deleteBtn}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    if (window.confirm('确定要删除这个对话吗？')) {
+                      deleteConversation(conv.id)
+                    }
+                  }}
+                >
+                  <Trash2 size={14} />
+                </button>
+              )}
             </div>
           ))
         )}

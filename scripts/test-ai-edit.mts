@@ -8,6 +8,7 @@ import { DiffEngine } from '../server/runtime/actions/diffEngine.ts'
 import { containsUnifiedDiff } from '../server/runtime/actions/diffDetection.ts'
 import { IntentClassifier } from '../server/runtime/actions/intentClassifier.ts'
 import { RenameEngine } from '../server/runtime/actions/renameEngine.ts'
+import { WebCitationOutputFormatter } from '../server/routes/chat.ts'
 import { CodeRuntime } from '../server/runtime/runtimes/code/index.ts'
 import { buildEvidenceGraph } from '../server/runtime/planner/evidenceGraph.ts'
 import { compileEvidenceRequirements, renderEvidenceRequirementPlan } from '../server/runtime/planner/evidenceRequirements.ts'
@@ -16,6 +17,10 @@ import { resolveGaps } from '../server/runtime/planner/gapResolver.ts'
 import { QuestionPlanner } from '../server/runtime/planner/questionPlanner.ts'
 import { buildChatPromptRuntime } from '../server/runtime/planner/promptRuntime.ts'
 import { buildCodeEditContext } from '../server/runtime/runtimes/code/edit/index.ts'
+import { EvidenceNeedRouter, parseEvidenceNeedDecision } from '../server/runtime/runtimes/search/evidenceNeedRouter.ts'
+import { decideStaticSearch } from '../server/runtime/runtimes/search/searchDecision.ts'
+import { detectWebSearchRequest, renderWebSearchEvidence } from '../server/runtime/runtimes/search/tavily.ts'
+import { applyWebEvidenceFilter, WebEvidenceFilter } from '../server/runtime/runtimes/search/webEvidenceFilter.ts'
 import { createTaskProfile, SkillsRuntime } from '../server/runtime/skills/skillsRuntime.ts'
 
 type TestFn = () => void | Promise<void>
@@ -269,6 +274,176 @@ test('PromptRuntime selects diff-rejection-repair when rejection context exists'
 
   assert.deepEqual(prompt.selectedSkills, ['core-grounding', 'project-context', 'diff-rejection-repair'])
   assert.match(prompt.content, /上一轮 diff 被拒绝/)
+})
+
+test('SearchRuntime detects explicit input-box web search requests', () => {
+  const prefixed = detectWebSearchRequest('联网搜索：Tavily search API 怎么用？\n\n📁 项目：demo')
+  assert.equal(prefixed.requested, true)
+  assert.equal(prefixed.query, 'Tavily search API 怎么用？')
+
+  const slash = detectWebSearchRequest('/search Vue 3 watch 文档')
+  assert.equal(slash.requested, true)
+  assert.equal(slash.query, 'Vue 3 watch 文档')
+
+  const casual = detectWebSearchRequest('联网搜一下 Tavily pricing')
+  assert.equal(casual.requested, true)
+  assert.equal(casual.query, 'Tavily pricing')
+
+  const plain = detectWebSearchRequest('解释一下 src/App.vue 里的 convertBs')
+  assert.equal(plain.requested, false)
+})
+
+test('SearchRuntime renders web evidence with stable source ids', () => {
+  const prompt = renderWebSearchEvidence({
+    provider: 'tavily',
+    query: 'Roven',
+    answer: 'summary',
+    results: [{
+      id: 'W1',
+      title: 'Result title',
+      url: 'https://example.com',
+      content: 'Result content',
+    }],
+  })
+
+  assert.match(prompt, /WEB SEARCH EVIDENCE/)
+  assert.match(prompt, /\[W1\] Result title/)
+  assert.match(prompt, /URL: https:\/\/example\.com/)
+  assert.match(prompt, /Cite sourced claims inline with source markers/)
+  assert.match(prompt, /Do not append a separate "来源" or "Sources" section/)
+})
+
+test('WebCitationOutputFormatter links inline markers and removes source section', () => {
+  const formatter = new WebCitationOutputFormatter(['https://example.com/a?q=(x)', 'https://example.com/b'])
+  const out = formatter.push('主要进展来自高层通话 [W1]，同时战场空袭仍在持续 [W2]。\n来源：\n[W1] Example A\n[W2] Example B')
+    + formatter.flush()
+
+  assert.match(out, /\[W1\]\(<https:\/\/example\.com\/a\?q=\(x\)>\)/)
+  assert.match(out, /\[W2\]\(<https:\/\/example\.com\/b>\)/)
+  assert.doesNotMatch(out, /来源/)
+  assert.doesNotMatch(out, /Example A/)
+})
+
+test('SearchDecisionLayer gates only explicit and forced search without keyword auto rules', () => {
+  assert.deepEqual(
+    decideStaticSearch({ message: '联网搜索：Tavily API', mode: 'off' }),
+    {
+      decision: 'search',
+      query: 'Tavily API',
+      reason: 'explicit-user-request',
+      confidence: 1,
+    },
+  )
+
+  assert.deepEqual(
+    decideStaticSearch({ message: '什么是 skill？', mode: 'force' }),
+    {
+      decision: 'search',
+      query: '什么是 skill？',
+      reason: 'force-button',
+      confidence: 1,
+    },
+  )
+
+  const off = decideStaticSearch({ message: '最新 Vite 版本是多少？', mode: 'off' })
+  assert.equal(off.decision, 'skip')
+  assert.equal(off.reason, 'not-needed')
+
+  const auto = decideStaticSearch({ message: '今天北京天气怎么样？', mode: 'auto' })
+  assert.equal(auto.decision, 'skip')
+  assert.equal(auto.reason, 'not-needed')
+})
+
+test('EvidenceNeedRouter converts structured model output into web evidence decisions', async () => {
+  const webRouter = new EvidenceNeedRouter(async () => JSON.stringify({
+    requiresWeb: true,
+    source: 'external_current',
+    query: '北京 今天 天气',
+    confidence: 0.92,
+    reason: 'answer depends on current external evidence',
+  }))
+  const webDecision = await webRouter.route({
+    message: '今天北京天气怎么样？',
+    hasProject: true,
+    currentDate: '2026-07-22',
+  })
+  assert.equal(webDecision.requiresWeb, true)
+  assert.equal(webDecision.source, 'external_current')
+  assert.equal(webDecision.query, '北京 今天 天气')
+  assert.equal(webDecision.confidence, 0.92)
+
+  const localRouter = new EvidenceNeedRouter(async () => JSON.stringify({
+    requiresWeb: false,
+    source: 'local_project',
+    query: null,
+    confidence: 0.87,
+    reason: 'answer should use selected project evidence',
+  }))
+  const localDecision = await localRouter.route({
+    message: '看看这个项目？',
+    hasProject: true,
+    currentDate: '2026-07-22',
+  })
+  assert.equal(localDecision.requiresWeb, false)
+  assert.equal(localDecision.source, 'local_project')
+  assert.equal(localDecision.query, null)
+})
+
+test('EvidenceNeedRouter parser falls back to user query when web query is omitted', () => {
+  const decision = parseEvidenceNeedDecision(
+    '{"requiresWeb":true,"source":"external_reference","query":null,"confidence":0.7,"reason":"external source needed"}',
+    'Tavily API 怎么用？',
+  )
+  assert.equal(decision.requiresWeb, true)
+  assert.equal(decision.query, 'Tavily API 怎么用？')
+})
+
+test('WebEvidenceFilter keeps primary evidence separate from related and rejected results', async () => {
+  const bundle = {
+    provider: 'tavily' as const,
+    query: 'question',
+    results: [
+      { id: 'W1', title: 'Direct result', url: 'https://primary.example/a', content: 'direct answer' },
+      { id: 'W2', title: 'Background result', url: 'https://related.example/b', content: 'background only' },
+      { id: 'W3', title: 'Off topic result', url: 'https://noise.example/c', content: 'off topic' },
+    ],
+  }
+
+  const filter = new WebEvidenceFilter(async () => JSON.stringify({
+    items: [
+      { id: 'W1', tier: 'primary', reason: 'directly answers query' },
+      { id: 'W2', tier: 'related', reason: 'background only' },
+      { id: 'W3', tier: 'rejected', reason: 'off topic' },
+    ],
+  }))
+
+  const filtered = await filter.filter(bundle)
+  assert.deepEqual(filtered.results.map(result => result.id), ['W1'])
+  assert.deepEqual(filtered.relatedResults?.map(result => result.id), ['W2'])
+  assert.deepEqual(filtered.rejectedResults?.map(result => result.id), ['W3'])
+
+  const prompt = renderWebSearchEvidence(filtered)
+  assert.match(prompt, /Primary results:/)
+  assert.match(prompt, /\[W1\] Direct result/)
+  assert.match(prompt, /Related results were withheld/)
+  assert.doesNotMatch(prompt, /Background result/)
+  assert.doesNotMatch(prompt, /\[W3\] Off topic result/)
+})
+
+test('WebEvidenceFilter withholds all results if no primary evidence remains', () => {
+  const bundle = {
+    provider: 'tavily' as const,
+    query: 'question',
+    results: [
+      { id: 'W1', title: 'Only result', url: 'https://example.com', content: 'content' },
+    ],
+  }
+
+  const filtered = applyWebEvidenceFilter(bundle, {
+    items: [{ id: 'W1', tier: 'rejected', reason: 'not useful' }],
+  })
+  assert.deepEqual(filtered.results.map(result => result.id), [])
+  assert.deepEqual(filtered.rejectedResults?.map(result => result.id), ['W1'])
 })
 
 test('SkillsRuntime scopes AtA protocol to investigate tasks', () => {

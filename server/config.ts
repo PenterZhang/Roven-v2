@@ -41,11 +41,32 @@ export interface ActiveModel {
   ref: string
 }
 
+export interface TavilyConfig {
+  apiKey?: string
+}
+
+export interface IMessageConfig {
+  enabled?: boolean
+  frequencySec?: number
+  contacts?: string[]
+  contactProfiles?: Array<{
+    name: string
+    phones?: string[]
+    emails?: string[]
+  }>
+  smartFilter?: boolean
+  draftReply?: boolean
+  autoReply?: boolean
+  logMessages?: boolean
+}
+
 export interface RovenConfig {
   activeModel: ActiveModel
   localModel: string
   providers: Record<string, ProviderConfig>
   onlineModels: OnlineModelEntry[]
+  tavily: TavilyConfig
+  imessage: IMessageConfig
 }
 
 const DEFAULT_CONFIG: RovenConfig = {
@@ -53,6 +74,17 @@ const DEFAULT_CONFIG: RovenConfig = {
   localModel: '',
   providers: {},
   onlineModels: [],
+  tavily: {},
+  imessage: {
+    enabled: false,
+    frequencySec: 5,
+    contacts: [],
+    contactProfiles: [],
+    smartFilter: true,
+    draftReply: false,
+    autoReply: false,
+    logMessages: false,
+  },
 }
 
 function ensureDir(): void {
