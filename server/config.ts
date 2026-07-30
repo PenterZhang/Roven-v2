@@ -48,6 +48,7 @@ export interface TavilyConfig {
 export interface IMessageConfig {
   enabled?: boolean
   frequencySec?: number
+  activeModel?: ActiveModel
   contacts?: string[]
   contactProfiles?: Array<{
     name: string
@@ -103,7 +104,12 @@ export function loadConfig(): RovenConfig {
   try {
     const raw = fs.readFileSync(CONFIG_PATH, 'utf-8')
     const parsed = JSON.parse(raw)
-    return { ...DEFAULT_CONFIG, ...parsed }
+    return {
+      ...DEFAULT_CONFIG,
+      ...parsed,
+      tavily: { ...DEFAULT_CONFIG.tavily, ...(parsed.tavily ?? {}) },
+      imessage: { ...DEFAULT_CONFIG.imessage, ...(parsed.imessage ?? {}) },
+    }
   } catch {
     return { ...DEFAULT_CONFIG }
   }
@@ -116,7 +122,12 @@ export function saveConfig(config: RovenConfig): void {
 
 export function updateConfig(patch: Partial<RovenConfig>): RovenConfig {
   const config = loadConfig()
-  const merged = { ...config, ...patch }
+  const merged = {
+    ...config,
+    ...patch,
+    tavily: patch.tavily ? { ...config.tavily, ...patch.tavily } : config.tavily,
+    imessage: patch.imessage ? { ...config.imessage, ...patch.imessage } : config.imessage,
+  }
   saveConfig(merged)
   return merged
 }

@@ -85,7 +85,7 @@
 .content {
   flex: 1;
   overflow-y: auto;
-  padding: 24px 32px 32px;
+  padding: 24px 32px 88px;
 }
 
 .section {
@@ -414,6 +414,10 @@
   font-size: 13px;
   font-family: var(--font-sans);
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   transition: all 0.2s;
 
   &:hover {
@@ -430,6 +434,10 @@
   font-size: 13px;
   font-family: var(--font-sans);
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   transition: all 0.2s;
 
   &:hover {
@@ -453,6 +461,34 @@
     background: rgba(244, 63, 94, 0.1);
     border-color: rgba(244, 63, 94, 0.5);
   }
+}
+
+.saveDock {
+  position: absolute;
+  right: 24px;
+  bottom: 20px;
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+}
+
+.saveHint {
+  max-width: 220px;
+  color: var(--text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.saveError {
+  color: #f43f5e;
 }
 
 // ─── iMessage Status Card ───
@@ -480,6 +516,13 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.statusActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .statusText {

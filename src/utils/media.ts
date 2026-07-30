@@ -87,6 +87,8 @@ export async function generateMedia(params: {
   n?: number
   size?: string
   ratio?: string
+  numFrames?: number
+  frameRate?: number
 }): Promise<{ url?: string; b64_json?: string }[]> {
   // 视频生成可能需要很长时间，不用 AbortSignal 超时
   const resp = await fetch('http://localhost:3900/api/chat/generate', {

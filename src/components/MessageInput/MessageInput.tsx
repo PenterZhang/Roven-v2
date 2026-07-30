@@ -84,6 +84,7 @@ export default function MessageInput() {
   const [isComposing, setIsComposing] = useState(false)
   const [webSearchEnabled, setWebSearchEnabled] = useState(false)
   const [isSendingIMessage, setIsSendingIMessage] = useState(false)
+  const [showIMessageDebugComposer, setShowIMessageDebugComposer] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
@@ -139,6 +140,10 @@ export default function MessageInput() {
       setCurrentDraft(null)
     }
   }, [currentId, loadDraft, setCurrentDraft])
+
+  useEffect(() => {
+    setShowIMessageDebugComposer(false)
+  }, [currentId])
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -374,10 +379,27 @@ export default function MessageInput() {
     setGenSettings({ ...prev, frameRate })
   }
 
+  if (isIMessageConversation && !showIMessageDebugComposer) {
+    return (
+      <div className={styles.wrapper}>
+        <div className={styles.imessageReadOnlyBar}>
+          <span className={styles.imessageReadOnlyText}>iMessage 会话由 Roven 处理回复；客户端默认不开放手动发送。</span>
+          <button
+            className={styles.imessageDebugBtn}
+            type="button"
+            onClick={() => setShowIMessageDebugComposer(true)}
+          >
+            调试发送
+          </button>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className={styles.wrapper}>
       {/* 附件栏：项目文件夹（常驻）+ 普通文件 */}
-      {(projectFolder || currentAttachedFiles.length > 0) && (
+      {!isIMessageConversation && (projectFolder || currentAttachedFiles.length > 0) && (
         <div className={styles.attachments}>
           {projectFolder && (
             <div key={projectFolder.id} className={styles.fileChip}>
@@ -407,6 +429,7 @@ export default function MessageInput() {
       )}
 
       {/* 添加按钮 + 生成设置 — 输入框上方 */}
+      {!isIMessageConversation && (
       <div className={styles.addWrapper} ref={addMenuRef}>
         <div
           className={styles.addMenuTrigger}
@@ -503,6 +526,7 @@ export default function MessageInput() {
         <input ref={fileInputRef} type="file" multiple accept={ACCEPT_TYPES} className={styles.hiddenInput} onChange={handleFileSelect} />
         <input ref={folderInputRef} type="file" className={styles.hiddenInput} onChange={handleFileSelect} {...({ webkitdirectory: '' } as unknown as React.HTMLAttributes<HTMLInputElement>)} />
       </div>
+      )}
 
       {/* 主输入区 */}
       <div className={styles.container}>
@@ -511,7 +535,7 @@ export default function MessageInput() {
           ref={textareaRef}
           className={styles.textarea}
           placeholder={isIMessageConversation
-            ? '输入 iMessage 回复；点击发送后通过 Messages 发出'
+            ? '调试发送 iMessage；正式流程应由 Roven/模型生成回复'
             : '输入消息...（可用“联网搜索：...”；Enter 发送，Shift+Enter 换行，可粘贴图片）'}
           value={currentInputText}
           rows={4}
@@ -524,17 +548,20 @@ export default function MessageInput() {
 
         {/* 右下角 */}
         <div className={styles.rightActions}>
-          <button
-            className={`${styles.webSearchBtn} ${webSearchEnabled ? styles.webSearchBtnActive : ''}`}
-            onClick={() => setWebSearchEnabled(v => !v)}
-            title={webSearchEnabled ? '联网搜索已开启' : '开启联网搜索'}
-            type="button"
-          >
-            <Globe size={14} />
-            <span>联网</span>
-          </button>
+          {!isIMessageConversation && (
+            <button
+              className={`${styles.webSearchBtn} ${webSearchEnabled ? styles.webSearchBtnActive : ''}`}
+              onClick={() => setWebSearchEnabled(v => !v)}
+              title={webSearchEnabled ? '联网搜索已开启' : '开启联网搜索'}
+              type="button"
+            >
+              <Globe size={14} />
+              <span>联网</span>
+            </button>
+          )}
 
           {/* 模型选择器 */}
+          {!isIMessageConversation && (
           <div className={styles.modelPicker} ref={modelPickerRef}>
             <button
               className={styles.modelBtn}
@@ -597,6 +624,7 @@ export default function MessageInput() {
               </div>
             )}
           </div>
+          )}
 
           {/* 发送/停止按钮 */}
           {isStreaming ? (

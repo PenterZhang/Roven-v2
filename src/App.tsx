@@ -4,12 +4,21 @@ import ChatPanel from '@/components/ChatPanel/ChatPanel'
 import SettingsPanel from '@/components/SettingsPanel/SettingsPanel'
 import { useUIStore } from '@/stores/uiStore'
 import { useChatStore } from '@/stores/chatStore'
+import { startIMessageService, stopIMessageService } from '@/services/imessageService'
 
 export default function App() {
   const settingsOpen = useUIStore((s) => s.settingsOpen)
   const closeSettings = useUIStore((s) => s.closeSettings)
   const loadConversations = useChatStore((s) => s.loadConversations)
   const isLoading = useChatStore((s) => s.isLoading)
+
+  // 初始化 iMessage 后台服务（独立于 SettingsPanel 运行）
+  useEffect(() => {
+    startIMessageService()
+    return () => {
+      stopIMessageService()
+    }
+  }, [])
 
   useEffect(() => {
     loadConversations()

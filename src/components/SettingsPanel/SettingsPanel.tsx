@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect } from 'react'
 import {
   Settings,
   User,
@@ -28,13 +28,15 @@ import {
   Activity,
 } from 'lucide-react'
 import { useModelStore } from '@/stores/modelStore'
+import { setIMessageServiceConfig, setIMessageStatusCallback } from '@/services/imessageService'
 import { useUIStore } from '@/stores/uiStore'
 import { useChatStore } from '@/stores/chatStore'
 import styles from './SettingsPanel.module.scss'
 
 type SettingsTab = 'general' | 'model' | 'search' | 'imessage' | 'theme'
+const DEFAULT_IMESSAGE_COUNTRY_CODE = '+86'
 
-interface IMessageRecentMessage {
+export interface IMessageRecentMessage {
   id: number
   sourceRowId?: number
   text: string
@@ -150,6 +152,11 @@ function SliderRow({ label, value, min, max, step, unit = '', onChange }: Slider
 
 export default function SettingsPanel() {
   const [activeTab, setActiveTab] = useState<SettingsTab>('general')
+  const settingsIntent = useUIStore((s) => s.settingsIntent)
+  const clearSettingsIntent = useUIStore((s) => s.clearSettingsIntent)
+  const closeSettings = useUIStore((s) => s.closeSettings)
+  const [settingsSaveStatus, setSettingsSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
+  const [settingsSaveMessage, setSettingsSaveMessage] = useState('')
 
   // General
   const [username, setUsername] = useState('Roven User')
@@ -202,6 +209,7 @@ export default function SettingsPanel() {
   // 启动时加载持久化配置
   useEffect(() => {
     loadAll()
+    loadPanelConfig()
     loadTavilyConfig()
     loadIMessageConfig()
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -219,14 +227,11 @@ export default function SettingsPanel() {
   const [imsgAutoReply, setImsgAutoReply] = useState(false)
   const [imsgContactProfiles, setImsgContactProfiles] = useState<IMessageContactProfile[]>([])
   const [showIMessageContactModal, setShowIMessageContactModal] = useState(false)
-  const [imsgContactForm, setImsgContactForm] = useState({ name: '', phone: '', email: '' })
+  const [imsgContactForm, setImsgContactForm] = useState({ name: '', phone: DEFAULT_IMESSAGE_COUNTRY_CODE, email: '' })
   const [imsgResult, setImsgResult] = useState('')
   const [imsgMessages, setImsgMessages] = useState<IMessageRecentMessage[]>([])
-  const imsgCursorRef = useRef(0)
-  const imsgPollingRef = useRef(false)
-  const appendIMessageIncoming = useChatStore((s) => s.appendIMessageIncoming)
-  const pushIMessageDraft = useChatStore((s) => s.pushIMessageDraft)
   const mergeIMessageContactConversations = useChatStore((s) => s.mergeIMessageContactConversations)
+  const deleteIMessageContactConversations = useChatStore((s) => s.deleteIMessageContactConversations)
 
   // Theme
   const [selectedTheme, setSelectedTheme] = useState(0)
@@ -274,6 +279,105 @@ export default function SettingsPanel() {
     disconnected: { text: '未连接', color: '#666' },
     error: { text: '连接错误', color: '#f43f5e' },
     scanning: { text: '检测中', color: '#f59e0b' },
+  }
+
+  const saveConfigPatch = async (patch: Record<string, unknown>) => {
+    const resp = await fetch('http://localhost:3900/api/config', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    })
+    if (!resp.ok) throw new Error(await resp.text())
+  }
+
+  const loadPanelConfig = async () => {
+    try {
+      const resp = await fetch('http://localhost:3900/api/config')
+      const data = await resp.json()
+      if (!data.success) return
+      const cfg = data.config || {}
+      const general = cfg.general || {}
+      const theme = cfg.theme || {}
+      const generation = cfg.generation || {}
+
+      if (typeof general.username === 'string') setUsername(general.username)
+      if (typeof general.autoStart === 'boolean') setAutoStart(general.autoStart)
+      if (typeof general.notifications === 'boolean') setNotifications(general.notifications)
+      if (typeof general.soundEffects === 'boolean') setSoundEffects(general.soundEffects)
+
+      if (typeof theme.selectedTheme === 'number') setSelectedTheme(Math.max(0, Math.min(THEMES.length - 1, theme.selectedTheme)))
+      if (typeof theme.fontSize === 'number') setFontSize(theme.fontSize)
+      if (typeof theme.radius === 'number') setRadius(theme.radius)
+      if (typeof theme.compactMode === 'boolean') setCompactMode(theme.compactMode)
+      if (typeof theme.showTimestamp === 'boolean') setShowTimestamp(theme.showTimestamp)
+
+      if (typeof generation.temperature === 'number') setTemperature(generation.temperature)
+      if (typeof generation.maxTokens === 'number') setMaxTokens(generation.maxTokens)
+      if (typeof generation.streamEnabled === 'boolean') setStreamEnabled(generation.streamEnabled)
+    } catch {
+      // server not running, ignore
+    }
+  }
+
+  useEffect(() => {
+    setIMessageStatusCallback(({ status, message }) => {
+      const nextStatus = status === 'connected'
+        ? 'connected'
+        : status === 'scanning'
+          ? 'scanning'
+          : status === 'error'
+            ? 'error'
+            : 'disconnected'
+      setImsgStatus(nextStatus)
+      if (message) setImsgResult(message)
+    })
+
+    return () => {
+      setIMessageStatusCallback(null)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (settingsIntent !== 'imessage-contact') return
+    setActiveTab('imessage')
+    setImsgContactForm({ name: '', phone: DEFAULT_IMESSAGE_COUNTRY_CODE, email: '' })
+    setShowIMessageContactModal(true)
+    clearSettingsIntent()
+  }, [settingsIntent, clearSettingsIntent])
+
+  const handleSaveCurrentSettings = async () => {
+    setSettingsSaveStatus('saving')
+    setSettingsSaveMessage('')
+    try {
+      if (activeTab === 'general') {
+        await saveConfigPatch({
+          general: { username, autoStart, notifications, soundEffects },
+        })
+      } else if (activeTab === 'model') {
+        await saveConfigPatch({
+          activeModel,
+          localModel,
+          providers,
+          onlineModels,
+          generation: { temperature, maxTokens, streamEnabled },
+        })
+      } else if (activeTab === 'search') {
+        await saveTavilyConfig()
+      } else if (activeTab === 'imessage') {
+        await saveIMessageConfig()
+      } else if (activeTab === 'theme') {
+        await saveConfigPatch({
+          theme: { selectedTheme, fontSize, radius, compactMode, showTimestamp },
+        })
+      }
+      setSettingsSaveStatus('saved')
+      setSettingsSaveMessage('已保存')
+    } catch (err: any) {
+      const message = err?.message || '保存失败'
+      setSettingsSaveStatus('error')
+      setSettingsSaveMessage(message)
+      if (activeTab === 'imessage') setImsgResult(message)
+    }
   }
 
   const renderGeneral = () => (
@@ -523,15 +627,48 @@ export default function SettingsPanel() {
       }),
     })
     if (!resp.ok) throw new Error(await resp.text())
+
+    // 同步更新后台服务配置
+    if ('enabled' in overrides || 'frequencySec' in overrides || 'draftReply' in overrides || 'contactProfiles' in overrides || 'autoReply' in overrides) {
+      setIMessageServiceConfig({
+        enabled: overrides.enabled ?? imsgEnabled,
+        frequency: overrides.frequencySec ?? imsgFrequency,
+        draftReply: overrides.draftReply ?? imsgDraftReply,
+        autoReply: overrides.autoReply ?? imsgAutoReply,
+        contactProfiles: overrides.contactProfiles ?? imsgContactProfiles,
+      })
+    }
   }
 
   const resetIMessageContactForm = () => {
-    setImsgContactForm({ name: '', phone: '', email: '' })
+    setImsgContactForm({ name: '', phone: DEFAULT_IMESSAGE_COUNTRY_CODE, email: '' })
+  }
+
+  const normalizeIMessagePhoneInput = (value: string): string => {
+    const trimmed = value.trim()
+    if (!trimmed || trimmed === DEFAULT_IMESSAGE_COUNTRY_CODE || trimmed === '86') return ''
+    const compact = trimmed.replace(/[\s()-]/g, '')
+    if (/^1\d{10}$/.test(compact)) return `${DEFAULT_IMESSAGE_COUNTRY_CODE}${compact}`
+    if (/^861\d{10}$/.test(compact)) return `+${compact}`
+    return compact
+  }
+
+  const mergeIMessageContactValues = (values: string[]): string[] => {
+    const seen = new Set<string>()
+    const merged: string[] = []
+    for (const value of values) {
+      const trimmed = value.trim()
+      const key = trimmed.toLowerCase()
+      if (!trimmed || seen.has(key)) continue
+      seen.add(key)
+      merged.push(trimmed)
+    }
+    return merged
   }
 
   const handleAddIMessageContact = async () => {
     const name = imsgContactForm.name.trim()
-    const phone = imsgContactForm.phone.trim()
+    const phone = normalizeIMessagePhoneInput(imsgContactForm.phone)
     const email = imsgContactForm.email.trim()
     if (!name) {
       setImsgResult('联系人称呼不能为空')
@@ -542,150 +679,36 @@ export default function SettingsPanel() {
       return
     }
 
+    const existing = imsgContactProfiles.find(profile => profile.name.trim().toLowerCase() === name.toLowerCase())
+    const mergedProfile = {
+      name,
+      phones: mergeIMessageContactValues([...(existing?.phones ?? []), phone]),
+      emails: mergeIMessageContactValues([...(existing?.emails ?? []), email]),
+    }
     const nextProfiles = [
-      ...imsgContactProfiles.filter(profile => profile.name !== name),
-      {
-        name,
-        phones: phone ? [phone] : [],
-        emails: email ? [email] : [],
-      },
+      ...imsgContactProfiles.filter(profile => profile.name.trim().toLowerCase() !== name.toLowerCase()),
+      mergedProfile,
     ]
     setImsgContactProfiles(nextProfiles)
     await saveIMessageConfig({ contactProfiles: nextProfiles })
-    await mergeIMessageContactConversations(nextProfiles[nextProfiles.length - 1])
+    await mergeIMessageContactConversations(mergedProfile)
     resetIMessageContactForm()
     setShowIMessageContactModal(false)
-    setImsgResult(`已添加联系人：${name}`)
+    setImsgResult(existing ? `已合并联系人账号：${name}` : `已添加联系人：${name}`)
   }
 
   const handleRemoveIMessageContact = async (name: string) => {
+    const removedProfile = imsgContactProfiles.find(profile => profile.name === name)
+    if (!removedProfile) return
+    if (!window.confirm(`确定删除 iMessage 联系人“${name}”吗？对应会话和消息记录也会从本地数据库删除。`)) {
+      return
+    }
+
     const nextProfiles = imsgContactProfiles.filter(profile => profile.name !== name)
-    setImsgContactProfiles(nextProfiles)
     await saveIMessageConfig({ contactProfiles: nextProfiles })
-  }
-
-  const primeIMessageCursor = async () => {
-    const resp = await fetch('http://localhost:3900/api/imessage/cursor')
-    const data = await resp.json()
-    if (!data.success) {
-      setImsgStatus('error')
-      setImsgResult(data.status?.hint || data.error || 'iMessage 游标初始化失败')
-      return false
-    }
-
-    imsgCursorRef.current = typeof data.latestId === 'number' ? data.latestId : 0
-    setImsgStatus('connected')
-    if (!imsgResult) {
-      setImsgResult('监听已就绪，后续只显示新收到的消息')
-    }
-    return true
-  }
-
-  const generateIMessageDraft = async (message: IMessageRecentMessage) => {
-    setImsgMessages(prev => prev.map(item => item.id === message.id
-      ? { ...item, draftStatus: 'generating', draftError: undefined }
-      : item
-    ))
-
-    try {
-      const resp = await fetch('http://localhost:3900/api/imessage/draft', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: message.text,
-          contact: message.handle,
-          messageId: message.id,
-        }),
-      })
-      const data = await resp.json()
-      if (!data.success) {
-        throw new Error(data.error || '草稿生成失败')
-      }
-
-      setImsgMessages(prev => prev.map(item => item.id === message.id
-        ? { ...item, draftStatus: 'ready', draft: data.draft || '好的，我稍后回复你。' }
-        : item
-      ))
-      await pushIMessageDraft(message.contactName || message.handle || '未知联系人', data.draft || '好的，我稍后回复你。')
-    } catch (err: any) {
-      setImsgMessages(prev => prev.map(item => item.id === message.id
-        ? { ...item, draftStatus: 'error', draftError: err?.message || '草稿生成失败' }
-        : item
-      ))
-    }
-  }
-
-  const pollIMessage = async () => {
-    if (imsgPollingRef.current) return
-    imsgPollingRef.current = true
-    try {
-      if (imsgCursorRef.current <= 0) {
-        await primeIMessageCursor()
-        return
-      }
-
-      const query = new URLSearchParams({
-        limit: '20',
-      })
-
-      const resp = await fetch(`http://localhost:3900/api/imessage/poll?${query.toString()}`)
-      const data = await resp.json()
-      if (!data.success) {
-        setImsgStatus('error')
-        setImsgResult(data.error || 'iMessage 监听失败')
-        return
-      }
-
-      if (typeof data.latestId === 'number') {
-        imsgCursorRef.current = Math.max(imsgCursorRef.current, data.latestId)
-      }
-
-      const incoming = Array.isArray(data.messages) ? data.messages as IMessageRecentMessage[] : []
-      if (incoming.length > 0) {
-        const maxId = Math.max(...incoming.map(message => message.id))
-        imsgCursorRef.current = Math.max(imsgCursorRef.current, maxId)
-        const preparedIncoming = incoming.map(message => ({
-          ...message,
-          draftStatus: imsgDraftReply ? 'generating' as const : 'idle' as const,
-        }))
-        setImsgMessages(prev => {
-          const seen = new Set<number>()
-          return [...preparedIncoming.slice().reverse(), ...prev]
-            .filter(message => {
-              if (seen.has(message.id)) return false
-              seen.add(message.id)
-              return true
-            })
-            .slice(0, 20)
-        })
-        setImsgResult(`捕获到 ${incoming.length} 条新消息`)
-        for (const message of incoming) {
-          appendIMessageIncoming({
-            id: message.sourceRowId || message.id,
-            text: message.text,
-            handle: message.contactName || message.handle,
-            date: message.date,
-          })
-        }
-        if (imsgDraftReply) {
-          for (const message of incoming) {
-            generateIMessageDraft(message)
-          }
-        }
-      } else if ((data.candidateCount ?? 0) > 0 && (data.filteredCount ?? 0) > 0) {
-        setImsgResult(`发现 ${data.candidateCount} 条新消息，但 ${data.filteredCount} 条未命中联系人档案`)
-      } else if ((data.scannedCount ?? 0) > 0 && (data.insertedCount ?? 0) > 0) {
-        setImsgResult(`扫描到 ${data.insertedCount} 条新记录，但没有命中联系人档案`)
-      } else if ((data.scannedCount ?? 0) > 0) {
-        setImsgResult(`扫描到 ${data.scannedCount} 条记录，但没有新增可处理消息`)
-      }
-      setImsgStatus('connected')
-    } catch {
-      setImsgStatus('error')
-      setImsgResult('无法连接到后端 iMessage 监听服务')
-    } finally {
-      imsgPollingRef.current = false
-    }
+    await deleteIMessageContactConversations(removedProfile)
+    setImsgContactProfiles(nextProfiles)
+    setImsgResult(`已删除联系人及本地会话：${name}`)
   }
 
   const handleTestIMessage = async () => {
@@ -703,9 +726,6 @@ export default function SettingsPanel() {
         setImsgStatus('connected')
         setImsgResult(`Messages 数据库可读，最近可解析文本消息 ${data.messages?.length ?? 0} 条`)
         setImsgMessages(data.messages || [])
-        imsgCursorRef.current = typeof data.latestId === 'number'
-          ? data.latestId
-          : Math.max(0, ...(data.messages || []).map((message: IMessageRecentMessage) => message.id))
       } else {
         setImsgStatus('error')
         setImsgResult(data.status?.hint || data.error || 'iMessage 检测失败')
@@ -715,34 +735,6 @@ export default function SettingsPanel() {
       setImsgResult('无法连接到后端服务')
     }
   }
-
-  useEffect(() => {
-    if (!imsgEnabled) return
-
-    let disposed = false
-    const intervalMs = Math.max(1, Math.min(60, imsgFrequency)) * 1000
-
-    const start = async () => {
-      await saveIMessageConfig().catch(() => {})
-      if (disposed) return
-      await primeIMessageCursor()
-      if (disposed) return
-      await pollIMessage()
-    }
-
-    start()
-    const timer = window.setInterval(() => {
-      if (!disposed) {
-        pollIMessage()
-      }
-    }, intervalMs)
-
-    return () => {
-      disposed = true
-      window.clearInterval(timer)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [imsgEnabled, imsgFrequency, imsgContactProfiles, imsgDraftReply])
 
   const renderOnlineModels = () => {
     const providerNames = Object.keys(providers)
@@ -1324,17 +1316,19 @@ export default function SettingsPanel() {
             {imsgEnabled ? '正在监听 iMessage 消息' : 'iMessage 检测未启用'}
           </span>
         </div>
-        <button
-          className={styles.primaryBtn}
-          onClick={handleTestIMessage}
-          disabled={imsgStatus === 'scanning'}
-        >
-          {imsgStatus === 'scanning' ? (
-            <><Loader2 size={14} className={styles.spin} /> 检测中</>
-          ) : (
-            imsgStatus === 'connected' ? '重新检测' : '检测连接'
-          )}
-        </button>
+        <div className={styles.statusActions}>
+          <button
+            className={styles.primaryBtn}
+            onClick={handleTestIMessage}
+            disabled={imsgStatus === 'scanning'}
+          >
+            {imsgStatus === 'scanning' ? (
+              <><Loader2 size={14} className={styles.spin} /> 检测中</>
+            ) : (
+              imsgStatus === 'connected' ? '重新检测' : '检测连接'
+            )}
+          </button>
+        </div>
       </div>
 
       {imsgResult && (
@@ -1357,9 +1351,7 @@ export default function SettingsPanel() {
         value={imsgEnabled}
         onChange={(value) => {
           setImsgEnabled(value)
-          if (!value) {
-            saveIMessageConfig({ enabled: value }).catch(() => {})
-          }
+          saveIMessageConfig({ enabled: value }).catch(() => {})
         }}
       />
 
@@ -1390,7 +1382,7 @@ export default function SettingsPanel() {
               setShowIMessageContactModal(true)
             }}
           >
-            <Plus size={14} /> 添加联系人
+            <Plus size={14} /> 新增联系人
           </button>
         </div>
         <div className={styles.contactList}>
@@ -1434,7 +1426,7 @@ export default function SettingsPanel() {
       />
       <ToggleRow
         label="生成回复草稿"
-        desc="新消息捕获后调用当前模型生成草稿；不会自动发送"
+        desc="新消息捕获后调用当前模型生成草稿；自动回复开启时由后端直接发送"
         value={imsgDraftReply}
         onChange={(value) => {
           setImsgDraftReply(value)
@@ -1443,7 +1435,7 @@ export default function SettingsPanel() {
       />
       <ToggleRow
         label="自动回复"
-        desc="预留：当前不会自动发送消息"
+        desc="实验：只回复联系人档案命中的新收到消息，不处理本机发出的回响"
         value={imsgAutoReply}
         onChange={(value) => {
           setImsgAutoReply(value)
@@ -1498,7 +1490,7 @@ export default function SettingsPanel() {
         <div className={styles.modalBackdrop}>
           <div className={styles.modalCard}>
             <div className={styles.modalHeader}>
-              <span>添加 iMessage 联系人</span>
+              <span>新增 iMessage 联系人</span>
               <button
                 className={styles.iconBtn}
                 type="button"
@@ -1525,8 +1517,9 @@ export default function SettingsPanel() {
                 className={styles.input}
                 value={imsgContactForm.phone}
                 onChange={(e) => setImsgContactForm(prev => ({ ...prev, phone: e.target.value }))}
-                placeholder="+86 138..."
+                placeholder="+86138..."
               />
+              <span className={styles.fieldHint}>默认中国区号；输入 11 位手机号会自动保存为 +86 格式。</span>
             </div>
             <div className={styles.field}>
               <label className={styles.label}>邮箱</label>
@@ -1555,7 +1548,7 @@ export default function SettingsPanel() {
                   setImsgResult(err?.message || '添加联系人失败')
                 })}
               >
-                确定
+                新增
               </button>
             </div>
           </div>
@@ -1623,8 +1616,6 @@ export default function SettingsPanel() {
     }
   }
 
-  const closeSettings = useUIStore((s) => s.closeSettings)
-
   return (
     <div className={styles.container}>
       <button className={styles.closeBtn} onClick={closeSettings} title="关闭设置 (Esc)">
@@ -1638,7 +1629,11 @@ export default function SettingsPanel() {
           <button
             key={tab.key}
             className={`${styles.tab} ${activeTab === tab.key ? styles.tabActive : ''}`}
-            onClick={() => setActiveTab(tab.key)}
+            onClick={() => {
+              setActiveTab(tab.key)
+              setSettingsSaveStatus('idle')
+              setSettingsSaveMessage('')
+            }}
           >
             {tab.icon}
             <span>{tab.label}</span>
@@ -1647,6 +1642,24 @@ export default function SettingsPanel() {
       </div>
       <div className={styles.content}>
         {renderContent()}
+      </div>
+      <div className={styles.saveDock}>
+        {settingsSaveMessage && (
+          <span className={`${styles.saveHint} ${settingsSaveStatus === 'error' ? styles.saveError : ''}`}>
+            {settingsSaveMessage}
+          </span>
+        )}
+        <button
+          className={styles.primaryBtn}
+          onClick={handleSaveCurrentSettings}
+          disabled={settingsSaveStatus === 'saving'}
+        >
+          {settingsSaveStatus === 'saving' ? (
+            <><Loader2 size={14} className={styles.spin} /> 保存中</>
+          ) : (
+            <><Check size={14} /> 保存</>
+          )}
+        </button>
       </div>
     </div>
   )

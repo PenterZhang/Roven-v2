@@ -1,6 +1,6 @@
 import { isIMessageConversationId, useChatStore } from '@/stores/chatStore'
 import { useUIStore } from '@/stores/uiStore'
-import { Plus, MessageCircle, MessageSquare, Trash2, Sparkles, Settings } from 'lucide-react'
+import { Plus, MessageCircle, MessageSquare, Trash2, Sparkles, Settings, UserPlus } from 'lucide-react'
 import styles from './Sidebar.module.scss'
 
 export default function Sidebar() {
@@ -12,6 +12,7 @@ export default function Sidebar() {
   const settingsOpen = useUIStore((s) => s.settingsOpen)
   const toggleSettings = useUIStore((s) => s.toggleSettings)
   const closeSettings = useUIStore((s) => s.closeSettings)
+  const openIMessageContactSettings = useUIStore((s) => s.openIMessageContactSettings)
 
   const handleSwitchConversation = (id: string) => {
     closeSettings()
@@ -73,11 +74,20 @@ export default function Sidebar() {
 
       <div className={styles.footer}>
         <button
-          className={`${styles.settingsBtn} ${settingsOpen ? styles.settingsActive : ''}`}
+          className={`${styles.footerBtn} ${settingsOpen ? styles.settingsActive : ''}`}
           onClick={toggleSettings}
+          aria-label="设置"
+          title="设置"
         >
           <Settings size={18} />
-          <span>设置</span>
+        </button>
+        <button
+          className={styles.footerBtn}
+          onClick={openIMessageContactSettings}
+          aria-label="新增联系人"
+          title="新增联系人"
+        >
+          <UserPlus size={18} />
         </button>
       </div>
     </aside>

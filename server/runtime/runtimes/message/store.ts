@@ -356,6 +356,10 @@ export class MessageStore {
       handleMatches: boolean
       textMatches: boolean
     }>
+    recentOutboundEchoes: Array<Pick<RuntimeMessage, 'id' | 'sourceRowId' | 'handle' | 'direction' | 'text' | 'status' | 'createdAt' | 'updatedAt'> & {
+      normalizedHandle: string
+      textExactMatch: boolean
+    }>
   }> {
     this.expireOldSentRegistry()
     const safeLimit = Math.max(1, Math.min(20, Math.floor(limit)))
@@ -383,6 +387,17 @@ export class MessageStore {
         LIMIT 20
       `).all(source, row.text, row.handle, row.sent_at) as any[]
 
+      const recentOutboundEchoes = this.db.prepare(`
+        SELECT *
+        FROM message_items
+        WHERE source = ?
+          AND direction = 'outbound'
+          AND status = 'outbound_echo'
+          AND created_at >= datetime(?, '-5 minutes')
+        ORDER BY source_rowid DESC
+        LIMIT 10
+      `).all(source, row.sent_at) as any[]
+
       return {
         ...entry,
         normalizedHandle: row.normalized_handle,
@@ -402,6 +417,22 @@ export class MessageStore {
             normalizedHandle,
             handleMatches: handleMatchesRegistry(normalizedHandle, row.normalized_handle),
             textMatches: normalizeRegistryText(message.text) === row.normalized_text,
+          }
+        }),
+        recentOutboundEchoes: recentOutboundEchoes.map(candidate => {
+          const message = mapMessage(candidate)
+          const normalizedHandle = normalizeRegistryHandle(message.handle)
+          return {
+            id: message.id,
+            sourceRowId: message.sourceRowId,
+            handle: message.handle,
+            direction: message.direction,
+            text: message.text,
+            status: message.status,
+            createdAt: message.createdAt,
+            updatedAt: message.updatedAt,
+            normalizedHandle,
+            textExactMatch: message.text === row.text,
           }
         }),
       }

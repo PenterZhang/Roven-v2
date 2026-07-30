@@ -54,14 +54,16 @@ function filterByContactProfiles(messages: RuntimeMessage[], profiles: MessageCo
   for (const message of messages) {
     const contactName = matchContactName(message.handle, validProfiles)
     if (contactName) {
-      matched.push({ ...message, contactName })
+      matched.push({ ...message, contactName, contactMatchReason: 'profile' })
+    } else if (validProfiles.length === 1) {
+      matched.push({ ...message, contactName: validProfiles[0].name.trim(), contactMatchReason: 'single_profile_fallback' })
     }
   }
   return matched
 }
 
 export class MessageRuntime {
-  private readonly scanner = new IMessageScanner()
+  readonly scanner = new IMessageScanner()
   private readonly store = new MessageStore()
 
   status(): MessageRuntimeStatus {
@@ -101,24 +103,42 @@ export class MessageRuntime {
 
   debug(limit = 10): {
     cursor: number
+    sourceLatestRowId: number
     sourceRecent: ReturnType<IMessageScanner['recentRaw']>
+    sourceOutboundRecent: Array<{ sourceRowId: number; guid: string; handle: string | null; text: string; textSource: string; service: string | null; date: string | null }>
     mirrorRecent: RuntimeMessage[]
   } {
     this.store.purgeInvalidExtractedTexts()
     this.store.reconcileSentEchoes('imessage')
+    const cursor = this.store.getCursor('imessage')
+    const sourceRecent = this.scanner.recentRaw(limit)
+    const sourceLatestRowId = this.scanner.latestRowId()
     return {
-      cursor: this.store.getCursor('imessage'),
-      sourceRecent: this.scanner.recentRaw(limit),
+      cursor,
+      sourceLatestRowId,
+      sourceRecent,
+      sourceOutboundRecent: sourceRecent
+        .filter(item => item.isFromMe)
+        .map(item => ({
+          sourceRowId: item.sourceRowId,
+          guid: item.sourceGuid,
+          handle: item.handle,
+          text: item.text,
+          textSource: item.raw?.text_source ?? 'unknown',
+          service: item.service,
+          date: item.messageDate,
+        })),
       mirrorRecent: this.store.listMessages({ source: 'imessage', limit }),
     }
   }
 
-  poll(options: { limit?: number; contacts?: string[]; contactProfiles?: MessageContactProfile[] } = {}): {
+  poll(options: { limit?: number; contactProfiles?: MessageContactProfile[] } = {}): {
     messages: MatchedRuntimeMessage[]
     scannedCount: number
     insertedCount: number
     filteredCount: number
     candidateCount: number
+    filteredCandidates: RuntimeMessage[]
     outboundEchoCount: number
     sentEchoCount: number
     latestId: number
@@ -139,26 +159,32 @@ export class MessageRuntime {
     const candidates = [...inboundCandidates, ...selfCandidates]
       .sort((a, b) => b.sourceRowId - a.sourceRowId)
       .slice(0, options.limit ?? 20)
+
+    // 用 contactProfiles 匹配 contactName
     const hasProfiles = (options.contactProfiles ?? []).some(profile => normalizeContact(profile.name))
-    const profileMessages = filterByContactProfiles(candidates, options.contactProfiles)
+    const messages = hasProfiles
+      ? filterByContactProfiles(candidates, options.contactProfiles)
+      : candidates.map(message => ({
+          ...message,
+          contactName: message.handle ?? undefined,  // 无 profile 时用 handle 作为 contactName
+          contactMatchReason: 'handle' as const,
+        }))
+    const matchedIds = new Set(messages.map(message => message.id))
+    const filteredCandidates = candidates.filter(message => !matchedIds.has(message.id))
+
     const outboundEchoCount = this.store.countMessages({
       source: 'imessage',
       status: 'outbound_echo',
       direction: 'outbound',
     })
-    const messages = hasProfiles
-      ? profileMessages
-      : filterByContacts(candidates, options.contacts).map(message => ({
-          ...message,
-          contactName: message.handle ?? undefined,
-        }))
-    this.store.markStatus(messages.map(message => message.id), 'seen')
+
     return {
       messages,
       scannedCount: scan.scannedCount,
       insertedCount: scan.insertedCount,
-      filteredCount: inboundCandidates.length + selfCandidates.length - messages.length,
+      filteredCount: filteredCandidates.length,
       candidateCount: inboundCandidates.length + selfCandidates.length,
+      filteredCandidates,
       outboundEchoCount,
       sentEchoCount: scan.sentEchoCount ?? 0,
       latestId: scan.latestCursor,
@@ -167,6 +193,14 @@ export class MessageRuntime {
 
   markDraft(messageId: number, draft: string): void {
     this.store.markDraft(messageId, draft, 'ready')
+  }
+
+  markSeen(messageIds: number[]): void {
+    this.store.markStatus(messageIds, 'seen')
+  }
+
+  markFailed(messageIds: number[]): void {
+    this.store.markStatus(messageIds, 'failed')
   }
 
   recordSentMessage(input: { handle: string | null; text: string; ttlMinutes?: number }) {
@@ -194,6 +228,14 @@ export class MessageRuntime {
   sentRegistryDebug(limit = 10) {
     this.store.reconcileSentEchoes('imessage')
     return this.store.sentRegistryDebug('imessage', limit)
+  }
+
+  debugStats(): { outboundEchoCount: number; outboundSentCount: number; pendingRegistryCount: number } {
+    return {
+      outboundEchoCount: this.store.countMessages({ source: 'imessage', status: 'outbound_echo', direction: 'outbound' }),
+      outboundSentCount: this.store.countMessages({ source: 'imessage', status: 'sent', direction: 'outbound' }),
+      pendingRegistryCount: this.store.listSentRegistry({ source: 'imessage', status: 'pending' }).length,
+    }
   }
 }
 

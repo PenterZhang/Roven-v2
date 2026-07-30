@@ -27,6 +27,14 @@
         color: var(--selection-user-color, #ffffff);
       }
     }
+
+    .imessageHeader {
+      color: rgba(255, 255, 255, 0.82);
+    }
+
+    .imessageText {
+      color: var(--text-on-accent);
+    }
   }
 
   &.assistant {
@@ -73,10 +81,12 @@
 }
 
 .content {
+  min-width: min(200px, 100%);
   padding: 10px 16px;
   font-size: 14px;
   line-height: 1.6;
-  word-break: break-word;
+  word-break: normal;
+  overflow-wrap: break-word;
   box-shadow: var(--shadow-sm);
   overflow-x: hidden;
   max-width: 100%;
@@ -94,11 +104,15 @@
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .imessageText {
   color: var(--text-primary);
-  word-break: break-word;
+  word-break: normal;
+  overflow-wrap: break-word;
   white-space: pre-wrap;
 }
 

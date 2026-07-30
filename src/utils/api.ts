@@ -89,6 +89,17 @@ export const conversationApi = {
     })
   },
 
+  deleteIMessageContactConversations(data: {
+    name: string
+    phones?: string[]
+    emails?: string[]
+  }): Promise<{ success: boolean; deletedIds: string[]; requestedIds?: string[] }> {
+    return request('/conversations/imessage/contact', {
+      method: 'DELETE',
+      body: JSON.stringify(data),
+    })
+  },
+
   // 添加消息
   addMessage(
     conversationId: string,

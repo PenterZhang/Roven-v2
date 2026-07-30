@@ -22,6 +22,10 @@ app.use(express.json())
 
 // 调试：记录所有请求
 app.use((req, _res, next) => {
+  if (req.path === '/api/imessage/poll') {
+    next()
+    return
+  }
   console.log(`[REQ] ${req.method} ${req.url}`)
   next()
 })

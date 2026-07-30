@@ -23,7 +23,8 @@
     "preelectron:build": "node scripts/ensure-better-sqlite3.mjs",
     "electron:build": "vite build && electron-builder",
     "lint": "eslint .",
-    "test:ai-edit": "tsx scripts/test-ai-edit.mts"
+    "test:ai-edit": "tsx scripts/test-ai-edit.mts",
+    "test:imessage-echo": "node --import tsx scripts/test-imessage-sent-echo.mts"
   },
   "dependencies": {
     "better-sqlite3": "^12.11.1",

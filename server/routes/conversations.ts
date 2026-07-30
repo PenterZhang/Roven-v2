@@ -4,6 +4,26 @@ import db from '../db.js'
 const router = Router()
 const IMESSAGE_CONVERSATION_PREFIX = 'imessage-'
 
+function encodeIMessageHandle(handle: string): string {
+  const normalized = handle.trim() || 'unknown'
+  return Buffer.from(normalized, 'utf8')
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '')
+}
+
+function imessageConversationId(handle: string): string {
+  return `${IMESSAGE_CONVERSATION_PREFIX}${encodeIMessageHandle(handle)}`
+}
+
+function deleteConversationRecords(id: string): boolean {
+  db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(id)
+  db.prepare('DELETE FROM conversation_drafts WHERE conversation_id = ?').run(id)
+  const result = db.prepare('DELETE FROM conversations WHERE id = ?').run(id)
+  return result.changes > 0
+}
+
 function parseAction(action: string | null | undefined) {
   if (!action) return undefined
   try {
@@ -80,7 +100,7 @@ router.get('/:id', (req, res) => {
   }
 })
 
-// 创建新对话
+// 创建新对话（如果已存在则忽略）
 router.post('/', (req, res) => {
   try {
     const { id, title } = req.body
@@ -91,7 +111,7 @@ router.post('/', (req, res) => {
     }
 
     db.prepare(`
-      INSERT INTO conversations (id, title)
+      INSERT OR IGNORE INTO conversations (id, title)
       VALUES (?, ?)
     `).run(id, title || '新对话')
 
@@ -141,6 +161,45 @@ router.put('/:id', (req, res) => {
   }
 })
 
+// 设置页删除 iMessage 联系人时，真实删除该联系人的称呼/手机号/邮箱会话和草稿。
+router.delete('/imessage/contact', (req, res) => {
+  try {
+    const { name, phones, emails } = req.body as {
+      name?: string
+      phones?: string[]
+      emails?: string[]
+    }
+    const contactName = String(name || '').trim()
+    if (!contactName) {
+      res.status(400).json({ error: 'name is required' })
+      return
+    }
+
+    const aliases = [
+      contactName,
+      ...(Array.isArray(phones) ? phones : []),
+      ...(Array.isArray(emails) ? emails : []),
+    ]
+      .map(item => String(item || '').trim())
+      .filter(Boolean)
+
+    const conversationIds = Array.from(new Set(aliases.map(imessageConversationId)))
+    const tx = db.transaction((ids: string[]) => {
+      const deletedIds: string[] = []
+      for (const id of ids) {
+        if (!id.startsWith(IMESSAGE_CONVERSATION_PREFIX)) continue
+        if (deleteConversationRecords(id)) deletedIds.push(id)
+      }
+      return deletedIds
+    })
+
+    const deletedIds = tx(conversationIds) as string[]
+    res.json({ success: true, deletedIds, requestedIds: conversationIds })
+  } catch (err: any) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
 // 删除对话（级联删除消息和草稿）
 router.delete('/:id', (req, res) => {
   try {
@@ -150,9 +209,9 @@ router.delete('/:id', (req, res) => {
       return
     }
 
-    const result = db.prepare('DELETE FROM conversations WHERE id = ?').run(id)
+    const deleted = deleteConversationRecords(id)
 
-    if (result.changes === 0) {
+    if (!deleted) {
       res.status(404).json({ error: '对话不存在' })
       return
     }
@@ -244,6 +303,16 @@ router.post('/:id/messages', (req, res) => {
     const conversation = db.prepare('SELECT id FROM conversations WHERE id = ?').get(id)
     if (!conversation) {
       res.status(404).json({ error: '对话不存在' })
+      return
+    }
+
+    const existing = db.prepare(`
+      SELECT id, role, content, thinking, action, created_at
+      FROM messages
+      WHERE id = ?
+    `).get(messageId)
+    if (existing) {
+      res.json(mapMessage(existing))
       return
     }
 

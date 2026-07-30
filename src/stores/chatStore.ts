@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import type { Conversation, Message, MessageContent, ContentPart, ActionState, DiffRejection } from '@/types'
 import { streamChat } from '@/utils/streamChat'
 import { conversationApi, actionApi } from '@/utils/api'
-import { saveImageToServer, saveMediaToServer, saveVideoToServer, getMediaUrl, isImageFile, generateMedia, detectImageIntent, detectVideoIntent } from '@/utils/media'
+import { saveImageToServer, saveMediaToServer, getMediaUrl, isImageFile, generateMedia, detectImageIntent, detectVideoIntent } from '@/utils/media'
 import { useModelStore } from './modelStore'
 import { useDraftStore } from './draftStore'
 
@@ -66,6 +66,11 @@ function formatDiffRejection(rejection?: DiffRejection): string {
   return `生成的修改建议未通过校验，未创建可应用 diff。\n\n原因：${reasonLabel}\n${details}`
 }
 
+function normalizeIMessageRole(role: Message['role'], content: MessageContent): Message['role'] {
+  if (typeof content !== 'string') return role
+  return content.trim().startsWith('📩') ? 'user' : 'assistant'
+}
+
 interface ChatState {
   conversations: Conversation[]
   currentId: string | null
@@ -84,10 +89,12 @@ interface ChatState {
   stopConversation: () => void
   updateMessageAction: (messageId: string, action: ActionState | undefined) => void
   ensureIMessageConversation: (handle: string) => Promise<string>
-  appendIMessageIncoming: (message: { id: number; text: string; handle: string | null; date: string | null }) => Promise<string>
+  appendIMessageIncoming: (message: { id: number; text: string; handle: string | null; date: string | null }, contactName?: string) => Promise<string>
   appendIMessageOutgoing: (message: { text: string; handle: string | null; date?: string | null }) => Promise<string>
   pushIMessageDraft: (handle: string, draft: string) => Promise<void>
+  clearIMessageDraft: (handle: string) => Promise<void>
   mergeIMessageContactConversations: (contact: { name: string; phones?: string[]; emails?: string[] }) => Promise<void>
+  deleteIMessageContactConversations: (contact: { name: string; phones?: string[]; emails?: string[] }) => Promise<void>
 }
 
 export const useChatStore = create<ChatState>((set, get) => ({
@@ -112,18 +119,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
         apiConversations.map(async (conv) => {
           try {
             const detail = await conversationApi.get(conv.id)
+            const isIMessageConversation = isIMessageConversationId(detail.id)
             return {
               id: detail.id,
               title: detail.title,
               messages: detail.messages.map((m) => ({
                 id: m.id,
-                role: m.role,
+                role: isIMessageConversation ? normalizeIMessageRole(m.role, m.content) : m.role,
                 content: m.content,
                 thinking: m.thinking || undefined,
                 action: m.action,
                 timestamp: new Date(m.created_at).getTime(),
               })),
-              kind: isIMessageConversationId(detail.id) ? 'imessage' : 'chat',
+              kind: isIMessageConversation ? 'imessage' : 'chat',
               createdAt: new Date(conv.created_at).getTime(),
               updatedAt: new Date(conv.updated_at).getTime(),
             }
@@ -780,14 +788,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
     return id
   },
 
-  appendIMessageIncoming: async (message) => {
+  appendIMessageIncoming: async (message, contactName?: string) => {
     if (/^(NSAttributedString|NSString|NSObject|NSDictionary|NSKeyedArchiver)$/i.test(message.text.trim())) {
       return get().ensureIMessageConversation(message.handle || '未知联系人')
     }
+
+    // 用 contactName 归类会话（如果提供），否则用 handle
+    const conversationKey = contactName || message.handle || '未知联系人'
     const handle = message.handle || '未知联系人'
-    const conversationId = await get().ensureIMessageConversation(handle)
+    const conversationId = await get().ensureIMessageConversation(conversationKey)
+
     const msgId = `imsg-${message.id}`
-    const content = `📩 ${handle}: ${message.text}`
+    // 显示：如果是 contactName，显示 "contactName (handle)"；否则显示 "handle"
+    const displayName = contactName && contactName !== handle ? `${contactName} (${handle})` : handle
+    const content = `📩 ${displayName}: ${message.text}`
     const timestamp = message.date ? new Date(message.date).getTime() : Date.now()
 
     set((s) => ({
@@ -802,7 +816,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ...c.messages,
             {
               id: msgId,
-              role: 'assistant',
+              role: 'user',
               content,
               timestamp,
             },
@@ -815,7 +829,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       await conversationApi.addMessage(conversationId, {
         messageId: msgId,
-        role: 'assistant',
+        role: 'user',
         content,
       })
     } catch (err) {
@@ -842,7 +856,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             ...c.messages,
             {
               id: msgId,
-              role: 'user',
+              role: 'assistant',
               content: message.text,
               timestamp,
             },
@@ -855,7 +869,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       await conversationApi.addMessage(conversationId, {
         messageId: msgId,
-        role: 'user',
+        role: 'assistant',
         content: message.text,
       })
     } catch (err) {
@@ -871,6 +885,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const draftStore = useDraftStore.getState()
     draftStore.setCurrentDraft(conversationId)
     draftStore.updateInputText(draft)
+    await draftStore.saveDraftImmediate()
+  },
+
+  clearIMessageDraft: async (handle) => {
+    const conversationId = await get().ensureIMessageConversation(handle || 'unknown')
+    const draftStore = useDraftStore.getState()
+    draftStore.setCurrentDraft(conversationId)
+    draftStore.updateInputText('')
     await draftStore.saveDraftImmediate()
   },
 
@@ -930,6 +952,48 @@ export const useChatStore = create<ChatState>((set, get) => ({
       })
     } catch (err) {
       console.error('Failed to merge iMessage conversations:', err)
+    }
+  },
+
+  deleteIMessageContactConversations: async (contact) => {
+    const name = contact.name.trim()
+    if (!name) return
+
+    const aliases = [name, ...(contact.phones ?? []), ...(contact.emails ?? [])]
+      .map(item => item.trim())
+      .filter(Boolean)
+    const localIds = Array.from(new Set(aliases.map(imessageConversationId)))
+    let idsToRemove = localIds
+
+    try {
+      const result = await conversationApi.deleteIMessageContactConversations(contact)
+      idsToRemove = Array.from(new Set([
+        ...localIds,
+        ...(result.requestedIds ?? []),
+        ...(result.deletedIds ?? []),
+      ]))
+    } catch (err) {
+      console.error('Failed to delete iMessage contact conversations:', err)
+      throw err
+    }
+
+    const idSet = new Set(idsToRemove)
+    const { currentId } = get()
+    set((s) => {
+      const conversations = s.conversations.filter(c => !idSet.has(c.id))
+      return {
+        conversations,
+        currentId: s.currentId && idSet.has(s.currentId) ? conversations[0]?.id ?? null : s.currentId,
+      }
+    })
+
+    const nextCurrentId = currentId && idSet.has(currentId)
+      ? get().conversations[0]?.id ?? null
+      : currentId
+    const draftStore = useDraftStore.getState()
+    idsToRemove.forEach(id => draftStore.removeConversationDraft(id))
+    if (currentId && idSet.has(currentId)) {
+      draftStore.setCurrentDraft(nextCurrentId)
     }
   },
 

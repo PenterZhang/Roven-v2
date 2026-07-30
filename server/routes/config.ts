@@ -48,7 +48,12 @@ router.patch('/', (req, res) => {
   try {
     const existing = loadConfig()
     const patch = req.body as Partial<RovenConfig>
-    const merged: RovenConfig = { ...existing, ...patch }
+    const merged: RovenConfig = {
+      ...existing,
+      ...patch,
+      tavily: patch.tavily ? { ...existing.tavily, ...patch.tavily } : existing.tavily,
+      imessage: patch.imessage ? { ...existing.imessage, ...patch.imessage } : existing.imessage,
+    }
     saveConfig(merged)
     res.json({ success: true, config: merged })
   } catch (err: any) {

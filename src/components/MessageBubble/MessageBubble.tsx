@@ -101,6 +101,16 @@ export default function MessageBubble({ message, isStreaming }: Props) {
       .trim()
   }
 
+  const textBody = typeof message.content === 'string'
+    ? message.content
+    : Array.isArray(message.content)
+      ? message.content
+          .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
+          .map((p) => p.text)
+          .join('\n')
+      : ''
+  const imessageMatch = textBody.match(/^📩\s*([^:\n]+)(?::|\n\n)([\s\S]*)$/)
+
   // 复制全部正文
   const handleCopyAll = async () => {
     const rawText = isUser
@@ -156,7 +166,14 @@ export default function MessageBubble({ message, isStreaming }: Props) {
                 ))}
               </div>
             )}
-            {textContent && <span>{textContent}</span>}
+            {imessageMatch ? (
+              <div className={styles.imessageContent}>
+                <div className={styles.imessageHeader}>📩 {imessageMatch[1].trim()}</div>
+                <div className={styles.imessageText}>{imessageMatch[2].trim()}</div>
+              </div>
+            ) : (
+              textContent && <span>{textContent}</span>
+            )}
           </div>
           <div className={styles.copyAllBtn} onClick={handleCopyAll}>
             <Copy size={12} />
@@ -180,15 +197,6 @@ export default function MessageBubble({ message, isStreaming }: Props) {
   }
 
   const updateMessageAction = useChatStore((s) => s.updateMessageAction)
-  const textBody = typeof message.content === 'string'
-    ? message.content
-    : Array.isArray(message.content)
-      ? message.content
-          .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
-          .map((p) => p.text)
-          .join('\n')
-      : ''
-  const imessageMatch = textBody.match(/^📩\s*([^:\n]+)(?::|\n\n)([\s\S]*)$/)
 
   return (
     <div className={`${styles.bubble} ${styles.assistant}`}>

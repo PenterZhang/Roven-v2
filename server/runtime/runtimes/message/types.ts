@@ -51,6 +51,7 @@ export interface MessageContactProfile {
 
 export interface MatchedRuntimeMessage extends RuntimeMessage {
   contactName?: string
+  contactMatchReason?: 'profile' | 'single_profile_fallback' | 'handle'
 }
 
 export interface MessageScanResult {

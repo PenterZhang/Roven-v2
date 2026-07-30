@@ -11,10 +11,9 @@ import { ReasoningProtocol } from '../runtime/planner/reasoningProtocol.js'
 import { buildChatPromptRuntime } from '../runtime/planner/promptRuntime.js'
 import { compileEvidenceRequirements, renderEvidenceRequirementPlan } from '../runtime/planner/evidenceRequirements.js'
 import { IntentType } from '../runtime/actions/types.js'
-import { renderWebSearchEvidence, TavilySearchRuntime } from '../runtime/runtimes/search/tavily.js'
+import { countWebSearchEvidenceResults, renderWebSearchEvidence, TavilySearchRuntime } from '../runtime/runtimes/search/tavily.js'
 import { EvidenceNeedRouter } from '../runtime/runtimes/search/evidenceNeedRouter.js'
 import { decideStaticSearch, type SearchDecision } from '../runtime/runtimes/search/searchDecision.js'
-import { WebEvidenceFilter } from '../runtime/runtimes/search/webEvidenceFilter.js'
 import type { LLMCallFn, StreamingLLMCallFn, LLMMessage } from '../runtime/planner/reasoningProtocol.js'
 const router = Router()
 
@@ -672,6 +671,7 @@ router.post('/', async (req, res) => {
       writeChatEvent(res, { status: 'checking_sources', done: false })
     }
 
+    const decisionStartedAt = Date.now()
     const searchDecision = await resolveSearchDecision({
       message: lastUserMsg.content,
       mode: webSearchMode ?? 'off',
@@ -679,6 +679,7 @@ router.post('/', async (req, res) => {
       model,
       ollamaHost,
     })
+    process.stdout.write(`[SearchDecision] elapsed=${Date.now() - decisionStartedAt}ms\n`)
     webSearchRequested = searchDecision.decision === 'search'
     process.stdout.write(`[SearchDecision] decision=${searchDecision.decision} mode=${webSearchMode ?? 'off'} reason=${searchDecision.reason} confidence=${searchDecision.confidence} project=${projectPath ? 'yes' : 'no'} query="${searchDecision.query}"\n`)
 
@@ -687,14 +688,13 @@ router.post('/', async (req, res) => {
       writeChatEvent(res, { status: 'searching', done: false })
       try {
         process.stdout.write(`[SearchRuntime] Tavily search start: query="${searchDecision.query}"\n`)
-        const bundle = await searchRuntime.search(searchDecision.query, { maxResults: 5, searchDepth: 'basic' })
-        const evidenceFilter = new WebEvidenceFilter(async (filterMessages) => {
-          return callOllamaForProtocol(filterMessages as LLMMessage[], model, ollamaHost || DEFAULT_OLLAMA_HOST)
-        })
-        const filteredBundle = await evidenceFilter.filter(bundle)
+        const searchStartedAt = Date.now()
+        const bundle = await searchRuntime.search(searchDecision.query, { maxResults: 10, searchDepth: 'basic' })
+        process.stdout.write(`[SearchRuntime] Tavily search elapsed=${Date.now() - searchStartedAt}ms\n`)
+        const filteredBundle = bundle
         webCitationUrls = filteredBundle.results.map(result => result.url)
         webSearchPrompt = renderWebSearchEvidence(filteredBundle)
-        process.stdout.write(`[SearchRuntime] Tavily results=${bundle.results.length}, primary=${filteredBundle.results.length}, related=${filteredBundle.relatedResults?.length ?? 0}, rejected=${filteredBundle.rejectedResults?.length ?? 0}, chars=${webSearchPrompt.length}\n`)
+        process.stdout.write(`[SearchRuntime] Tavily results=${bundle.results.length}, injected=${countWebSearchEvidenceResults(filteredBundle)}, chars=${webSearchPrompt.length}\n`)
         process.stdout.write(`[WebEvidence] injected provider=${filteredBundle.provider}, query="${filteredBundle.query}", sourceIds=${filteredBundle.results.map(result => result.id).join(',') || 'none'}\n`)
       } catch (err: any) {
         process.stdout.write(`[SearchRuntime] failed: ${err?.message ?? 'unknown error'}\n`)

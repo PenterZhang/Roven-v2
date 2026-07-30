@@ -5,8 +5,20 @@ const execFileAsync = promisify(execFile)
 
 export interface IMessageSendResult {
   handle: string
+  transport: 'imsg'
   stdout: string
   stderr: string
+  json?: unknown
+}
+
+function parseJsonOutput(stdout: string): unknown {
+  const text = stdout.trim()
+  if (!text) return undefined
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
 }
 
 export async function sendIMessage(input: { handle: string; text: string }): Promise<IMessageSendResult> {
@@ -18,26 +30,26 @@ export async function sendIMessage(input: { handle: string; text: string }): Pro
     throw new Error('iMessage sending only works on macOS.')
   }
 
-  const script = `
-on run argv
-  set targetHandle to item 1 of argv
-  set messageText to item 2 of argv
-  tell application "Messages"
-    set targetService to first service whose service type = iMessage
-    set targetBuddy to buddy targetHandle of targetService
-    send messageText to targetBuddy
-  end tell
-end run
-`
-
   try {
-    const { stdout, stderr } = await execFileAsync('osascript', ['-e', script, handle, text], {
+    const { stdout, stderr } = await execFileAsync('imsg', [
+      'send',
+      '--to',
+      handle,
+      '--text',
+      text,
+    ], {
       timeout: 30000,
       maxBuffer: 1024 * 1024,
     })
-    return { handle, stdout, stderr }
+    return {
+      handle,
+      transport: 'imsg',
+      stdout,
+      stderr,
+      json: parseJsonOutput(stdout),
+    }
   } catch (err: any) {
     const detail = [err?.message, err?.stderr, err?.stdout].filter(Boolean).join('\n').trim()
-    throw new Error(detail || 'Failed to send iMessage.')
+    throw new Error(detail || 'Failed to send iMessage with imsg.')
   }
 }
