@@ -27,6 +27,42 @@ ToolExecutor（`server/runtime/planner/toolExecutor.ts`）根据意图和实体�
       → rg 搜索
 ```
 
+## Chat 路由（搜索决策）
+
+`chat.ts` 中有独立的搜索决策管道，在 ToolExecutor 之前运行：
+
+```
+用户消息
+  ↓ webSearchMode = 'auto' | 'force' | 'off'
+decideStaticSearch() — 强规则（"联网搜索"、"最新" 等关键词）
+  ↓ 命中 → decision='search'
+TavilySearchRuntime.search()
+  ↓ 未命中 且 mode='auto'
+EvidenceNeedRouter — LLM 判断 requiresWeb / source / query
+  ↓ requiresWeb=true
+TavilySearchRuntime.search()
+  ↓ requiresWeb=false 或 mode='off'
+跳过搜索，继续 Planner 管道
+```
+
+## iMessage 路由（独立体系）
+
+`imessage.ts` 是独立的路由体系，不经过 ToolExecutor：
+
+```
+轮询消息
+  ↓
+resolveIMessageCommand() — 斜杠命令（/tm, /s, /t, /m 等）
+  ↓ 匹配
+内置命令处理（Terminal / Search / Task / Model）
+  ↓ 不匹配斜杠
+generateDraft() — LLM 生成回复草稿
+  ├─ buildSmartSearchEvidence() — 联网搜索（EvidenceNeedRouter）
+  └─ callReplyModel() — 本地 Ollama / 在线 API
+  ↓
+IMessageSender — 发送 iMessage
+```
+
 ## Fallback 链
 
 ```

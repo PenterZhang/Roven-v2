@@ -724,8 +724,8 @@ export default function SettingsPanel() {
       const data = await resp.json()
       if (data.success) {
         setImsgStatus('connected')
-        setImsgResult(`Messages 数据库可读，最近可解析文本消息 ${data.messages?.length ?? 0} 条`)
-        setImsgMessages(data.messages || [])
+        setImsgResult('Messages 数据库可读；连接检测不会同步历史消息')
+        setImsgMessages([])
       } else {
         setImsgStatus('error')
         setImsgResult(data.status?.hint || data.error || 'iMessage 检测失败')

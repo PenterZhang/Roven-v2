@@ -1,6 +1,11 @@
 import { IMessageScanner } from './imessageScanner.js'
 import { MessageStore } from './store.js'
-import type { MatchedRuntimeMessage, MessageContactProfile, MessageRuntimeStatus, MessageScanResult, RuntimeMessage } from './types.js'
+import type { MatchedRuntimeMessage, MessageContactProfile, MessageRuntimeStatus, MessageScanResult, RuntimeMessage, SourceMessage } from './types.js'
+
+const IMESSAGE_RAW_SCAN_LIMIT = 200
+const IMESSAGE_INBOUND_BACKFILL_LIMIT = 1000
+const IMESSAGE_INBOUND_BACKFILL_ROW_WINDOW = 1000
+const IMESSAGE_INBOUND_BACKFILL_RECENCY_MS = 2 * 60 * 60 * 1000
 
 function normalizeContact(value: string | null | undefined): string {
   return (value ?? '').trim().toLowerCase()
@@ -55,11 +60,39 @@ function filterByContactProfiles(messages: RuntimeMessage[], profiles: MessageCo
     const contactName = matchContactName(message.handle, validProfiles)
     if (contactName) {
       matched.push({ ...message, contactName, contactMatchReason: 'profile' })
-    } else if (validProfiles.length === 1) {
-      matched.push({ ...message, contactName: validProfiles[0].name.trim(), contactMatchReason: 'single_profile_fallback' })
     }
   }
   return matched
+}
+
+function hasContactProfiles(profiles: MessageContactProfile[] | undefined): boolean {
+  return (profiles ?? []).some(profile => normalizeContact(profile.name))
+}
+
+function filterSourceMessagesByContactProfiles(messages: SourceMessage[], profiles: MessageContactProfile[] | undefined): SourceMessage[] {
+  if (!hasContactProfiles(profiles)) return []
+  return messages.filter(message => Boolean(matchContactName(message.handle, profiles)))
+}
+
+function dedupeSourceMessages(messages: SourceMessage[]): SourceMessage[] {
+  const seen = new Set<number>()
+  const deduped: SourceMessage[] = []
+  for (const message of messages) {
+    if (seen.has(message.sourceRowId)) continue
+    seen.add(message.sourceRowId)
+    deduped.push(message)
+  }
+  return deduped
+}
+
+function isRecentBackfillCandidate(message: SourceMessage, cursor: number): boolean {
+  if (message.isFromMe) return false
+  if (message.sourceRowId <= Math.max(0, cursor - IMESSAGE_INBOUND_BACKFILL_ROW_WINDOW)) return false
+  if (!message.messageDate) return false
+
+  const timestamp = Date.parse(message.messageDate)
+  if (!Number.isFinite(timestamp)) return false
+  return Date.now() - timestamp <= IMESSAGE_INBOUND_BACKFILL_RECENCY_MS
 }
 
 export class MessageRuntime {
@@ -78,19 +111,44 @@ export class MessageRuntime {
     return cursor
   }
 
-  scan(limit = 100): MessageScanResult {
+  scan(limit = 100, contactProfiles?: MessageContactProfile[]): MessageScanResult {
     this.store.purgeInvalidExtractedTexts()
     this.store.reconcileSentEchoes('imessage')
     const cursor = this.store.getCursor('imessage')
-    const sourceMessages = this.scanner.scanAfter(cursor, limit)
+
+    if (!hasContactProfiles(contactProfiles)) {
+      const latestCursor = Math.max(cursor, this.scanner.latestRowId())
+      this.store.setCursor('imessage', latestCursor)
+      return {
+        source: 'imessage',
+        scannedCount: 0,
+        extractedCount: 0,
+        backfilledCount: 0,
+        insertedCount: 0,
+        sentEchoCount: 0,
+        latestCursor,
+      }
+    }
+
+    const sourceScan = this.scanner.scanAfter(cursor, Math.max(IMESSAGE_RAW_SCAN_LIMIT, limit))
+    const backfillMessages = cursor > 0
+      ? this.scanner.recentInbound(IMESSAGE_INBOUND_BACKFILL_LIMIT)
+          .filter(message => isRecentBackfillCandidate(message, cursor))
+      : []
+    const sourceMessages = filterSourceMessagesByContactProfiles(dedupeSourceMessages([
+      ...sourceScan.messages,
+      ...backfillMessages,
+    ]), contactProfiles)
     const inserted = this.store.insertSourceMessages(sourceMessages)
     const reconciledEchoes = this.store.reconcileSentEchoes('imessage')
-    const latestCursor = Math.max(cursor, inserted.latestCursor)
+    const latestCursor = Math.max(cursor, sourceScan.scannedThroughRowId)
     this.store.setCursor('imessage', latestCursor)
 
     return {
       source: 'imessage',
-      scannedCount: sourceMessages.length,
+      scannedCount: sourceScan.rawScannedCount,
+      extractedCount: sourceScan.messages.length,
+      backfilledCount: backfillMessages.length,
       insertedCount: inserted.insertedCount,
       sentEchoCount: inserted.sentEchoCount + reconciledEchoes,
       latestCursor,
@@ -142,33 +200,22 @@ export class MessageRuntime {
     outboundEchoCount: number
     sentEchoCount: number
     latestId: number
+    extractedCount: number
+    backfilledCount: number
   } {
-    const scan = this.scan(Math.max(20, options.limit ?? 20))
+    const scan = this.scan(Math.max(20, options.limit ?? 20), options.contactProfiles)
     const inboundCandidates = this.store.listMessages({
       source: 'imessage',
       status: 'new',
       direction: 'inbound',
       limit: options.limit ?? 20,
     })
-    const selfCandidates = this.store.listMessages({
-      source: 'imessage',
-      status: 'outbound_echo',
-      direction: 'outbound',
-      limit: options.limit ?? 20,
-    })
-    const candidates = [...inboundCandidates, ...selfCandidates]
+    const candidates = inboundCandidates
       .sort((a, b) => b.sourceRowId - a.sourceRowId)
       .slice(0, options.limit ?? 20)
 
-    // 用 contactProfiles 匹配 contactName
-    const hasProfiles = (options.contactProfiles ?? []).some(profile => normalizeContact(profile.name))
-    const messages = hasProfiles
-      ? filterByContactProfiles(candidates, options.contactProfiles)
-      : candidates.map(message => ({
-          ...message,
-          contactName: message.handle ?? undefined,  // 无 profile 时用 handle 作为 contactName
-          contactMatchReason: 'handle' as const,
-        }))
+    // iMessage 必须命中联系人档案才进入 UI/自动回复；无联系人时只扫描入库和推进 cursor。
+    const messages = filterByContactProfiles(candidates, options.contactProfiles)
     const matchedIds = new Set(messages.map(message => message.id))
     const filteredCandidates = candidates.filter(message => !matchedIds.has(message.id))
 
@@ -183,11 +230,13 @@ export class MessageRuntime {
       scannedCount: scan.scannedCount,
       insertedCount: scan.insertedCount,
       filteredCount: filteredCandidates.length,
-      candidateCount: inboundCandidates.length + selfCandidates.length,
+      candidateCount: inboundCandidates.length,
       filteredCandidates,
       outboundEchoCount,
       sentEchoCount: scan.sentEchoCount ?? 0,
       latestId: scan.latestCursor,
+      extractedCount: scan.extractedCount ?? 0,
+      backfilledCount: scan.backfilledCount ?? 0,
     }
   }
 

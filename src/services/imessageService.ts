@@ -40,6 +40,10 @@ function setStatus(status: string, message?: string) {
   statusCallback?.({ status, message })
 }
 
+function hasContactProfiles(): boolean {
+  return (config.contactProfiles ?? []).some(profile => profile.name?.trim())
+}
+
 export function setIMessageServiceConfig(newConfig: Partial<IMessageConfig>) {
   config = { ...config, ...newConfig }
   saveConfig(config)
@@ -161,6 +165,10 @@ async function poll(): Promise<void> {
     setStatus('idle', 'iMessage 未启用')
     return
   }
+  if (!hasContactProfiles()) {
+    setStatus('connected', '未添加 iMessage 联系人，已暂停同步')
+    return
+  }
 
   try {
     const query = new URLSearchParams({ limit: '20' })
@@ -191,6 +199,7 @@ async function poll(): Promise<void> {
     if (incoming.length > 0) {
       const chatStore = useChatStore.getState()
       for (const message of incoming) {
+        if (!message.contactName) continue
         // contactName 来自后端匹配（如果有 contactProfiles）
         chatStore.appendIMessageIncoming({
           id: message.sourceRowId || message.id,

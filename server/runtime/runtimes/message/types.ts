@@ -26,6 +26,13 @@ export interface SourceMessage {
   raw: Record<string, unknown>
 }
 
+export interface SourceScanResult {
+  source: MessageSourceType
+  messages: SourceMessage[]
+  rawScannedCount: number
+  scannedThroughRowId: number
+}
+
 export interface RuntimeMessage {
   id: number
   source: MessageSourceType
@@ -51,12 +58,14 @@ export interface MessageContactProfile {
 
 export interface MatchedRuntimeMessage extends RuntimeMessage {
   contactName?: string
-  contactMatchReason?: 'profile' | 'single_profile_fallback' | 'handle'
+  contactMatchReason?: 'profile'
 }
 
 export interface MessageScanResult {
   source: MessageSourceType
   scannedCount: number
+  extractedCount?: number
+  backfilledCount?: number
   insertedCount: number
   sentEchoCount?: number
   latestCursor: number

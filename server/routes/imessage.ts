@@ -1276,11 +1276,7 @@ async function sendGeneratedReply(message: MatchedRuntimeMessage, config: RovenC
 }
 
 function shouldAutoReply(message: MatchedRuntimeMessage): boolean {
-  if (message.direction === 'inbound') return true
-
-  // Sending to yourself can appear in Messages as is_from_me=1. Those rows are
-  // stored as outbound_echo unless they match Roven's sent registry.
-  return message.direction === 'outbound' && message.status === 'outbound_echo'
+  return message.direction === 'inbound' && message.status === 'new'
 }
 
 router.get('/status', (_req, res) => {
@@ -1304,7 +1300,7 @@ router.post('/test', (_req, res) => {
   try {
     const status = runtime.status()
     const latestId = status.ok ? runtime.primeCursor() : 0
-    const messages = status.ok ? runtime.recent(5).map(toApiMessage) : []
+    const messages: ReturnType<typeof toApiMessage>[] = []
     res.json({ success: status.ok, status, messages, latestId, error: status.ok ? undefined : status.error })
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message ?? 'iMessage test failed' })
@@ -1334,6 +1330,8 @@ router.get('/poll', async (req, res) => {
         filteredCandidates: [],
         latestId: 0,
         scannedCount: 0,
+        extractedCount: 0,
+        backfilledCount: 0,
         filteredCount: 0,
         insertedCount: 0,
         sentEchoCount: 0,
@@ -1372,6 +1370,8 @@ router.get('/poll', async (req, res) => {
       filteredCandidates: result.filteredCandidates.map(toApiMessage),
       latestId: result.latestId,
       scannedCount: result.scannedCount,
+      extractedCount: result.extractedCount,
+      backfilledCount: result.backfilledCount,
       filteredCount: result.filteredCount,
       insertedCount: result.insertedCount,
       sentEchoCount: result.sentEchoCount ?? 0,
@@ -1388,7 +1388,9 @@ router.get('/poll', async (req, res) => {
 router.post('/scan', (req, res) => {
   try {
     const limit = typeof req.body?.limit === 'number' ? req.body.limit : 100
-    const result = runtime.scan(limit)
+    const config = loadConfig().imessage ?? {}
+    const contactProfiles = Array.isArray(config.contactProfiles) ? config.contactProfiles : []
+    const result = runtime.scan(limit, contactProfiles)
     res.json({ success: true, result })
   } catch (err: any) {
     res.status(500).json({ success: false, error: err?.message ?? 'iMessage scan failed' })
